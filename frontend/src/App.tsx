@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2 } from "lucide-react";
 import { apiGet, apiPost, initBridge } from "./bridge";
-import { HistoryLedger } from "./components/HistoryLedger";
+import {
+  HistoryLedger,
+  type CachedHistoryAudio,
+  type HistoryFilter,
+} from "./components/HistoryLedger";
 import { RulesCard } from "./components/RulesCard";
 import { StatusBento } from "./components/StatusBento";
 import { WorkbenchCard } from "./components/WorkbenchCard";
 import type {
+  ArchiveStats,
   CleanPreviewResponse,
+  HistoryAudioResponse,
   HistoryRecord,
   PluginConfig,
   StatusResponse,
@@ -18,16 +24,26 @@ const DEFAULT_CONFIG: PluginConfig = {
   enabled: true,
   tts_provider_id: "",
   trigger_mode: "ai_autonomous",
+  scope_mode: "all",
+  allowed_umos: [],
+  session_cooldown_sec: 0,
+  daily_max_count: 0,
+  daily_max_chars: 0,
   max_text_length: 180,
   clean_markdown: true,
   strip_stage_directions: true,
+  allow_emotion_tags: true,
+  emotion_tags_fish_only: true,
   enable_transcode_ogg: true,
   ffmpeg_path: "ffmpeg",
   tts_timeout_sec: 30,
   ffmpeg_timeout_sec: 20,
   max_concurrent_transcodes: 2,
   fallback_send_raw_on_no_ffmpeg: true,
+  send_recording_action: true,
+  reply_to_in_group: true,
   notify_user_on_failure: false,
+  save_history_audio: true,
 };
 
 interface ToastState {
@@ -39,20 +55,37 @@ const CONFIG_KEYS: (keyof PluginConfig)[] = [
   "enabled",
   "tts_provider_id",
   "trigger_mode",
+  "scope_mode",
+  "allowed_umos",
+  "session_cooldown_sec",
+  "daily_max_count",
+  "daily_max_chars",
   "max_text_length",
   "clean_markdown",
   "strip_stage_directions",
+  "allow_emotion_tags",
+  "emotion_tags_fish_only",
   "enable_transcode_ogg",
   "ffmpeg_path",
   "tts_timeout_sec",
   "ffmpeg_timeout_sec",
   "max_concurrent_transcodes",
   "fallback_send_raw_on_no_ffmpeg",
+  "send_recording_action",
+  "reply_to_in_group",
   "notify_user_on_failure",
+  "save_history_audio",
 ];
 
 function configsEqual(a: PluginConfig, b: PluginConfig): boolean {
-  return CONFIG_KEYS.every((key) => a[key] === b[key]);
+  return CONFIG_KEYS.every((key) => {
+    const va = a[key];
+    const vb = b[key];
+    if (Array.isArray(va) && Array.isArray(vb)) {
+      return va.length === vb.length && va.every((item, idx) => item === vb[idx]);
+    }
+    return va === vb;
+  });
 }
 
 interface PreviewAudioState {
@@ -84,7 +117,7 @@ export function App() {
   const dirty = !configsEqual(draftConfig, savedConfig);
 
   const [draftText, setDraftText] = useState(
-    "（轻笑）今天辛苦啦，早点盖好被子休息吧，晚安。"
+    "[soft tone] （轻笑）今天辛苦啦，早点盖好被子休息吧，[whispering] 晚安。"
   );
   const [preview, setPreview] = useState<CleanPreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -93,15 +126,23 @@ export function App() {
   const [sending, setSending] = useState(false);
   const [previewAudio, setPreviewAudio] = useState<PreviewAudioState | null>(null);
 
-  const [historyFilter, setHistoryFilter] = useState<"all" | "failed">("all");
+  const [historyFilter, setHistoryFilter] = useState<HistoryFilter>("all");
   const [historyRecords, setHistoryRecords] = useState<HistoryRecord[]>([]);
+  const [archiveStats, setArchiveStats] = useState<ArchiveStats | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [clearingHistory, setClearingHistory] = useState(false);
+  const [audioCache, setAudioCache] = useState<Record<string, CachedHistoryAudio>>({});
+  const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
+  const [activeAudioId, setActiveAudioId] = useState<string | null>(null);
+  const [downloadingAudioId, setDownloadingAudioId] = useState<string | null>(null);
+  const [starringId, setStarringId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const [toast, setToast] = useState<ToastState | null>(null);
   const [bridgeError, setBridgeError] = useState<string>("");
   const toastTimerRef = useRef<number | null>(null);
   const audioUrlRef = useRef<string | null>(null);
+  const historyAudioUrlsRef = useRef<Record<string, string>>({});
 
   const showToast = useCallback((type: "ok" | "warn" | "err", text: string) => {
     setToast({ type, text });
@@ -113,14 +154,22 @@ export function App() {
     }, 4200);
   }, []);
 
-  const loadHistory = useCallback(async (filter: "all" | "failed") => {
+  const loadHistory = useCallback(async (filter: HistoryFilter) => {
     setHistoryLoading(true);
     try {
-      const res = await apiGet<{ ok: boolean; records: HistoryRecord[] }>(
-        "history",
-        { status: filter }
-      );
+      const res = await apiGet<{
+        ok: boolean;
+        records: HistoryRecord[];
+        archive_stats?: ArchiveStats;
+        today_usage?: { date: string; count: number; chars: number };
+      }>("history", { status: filter });
       setHistoryRecords(res.records || []);
+      if (res.archive_stats) {
+        setArchiveStats(res.archive_stats);
+      }
+      if (res.today_usage) {
+        setStatus((prev) => (prev ? { ...prev, today_usage: res.today_usage } : prev));
+      }
     } catch (err) {
       showToast("err", err instanceof Error ? err.message : "加载账本失败");
     } finally {
@@ -178,6 +227,10 @@ export function App() {
       if (audioUrlRef.current) {
         URL.revokeObjectURL(audioUrlRef.current);
       }
+      Object.values(historyAudioUrlsRef.current).forEach((url) => {
+        URL.revokeObjectURL(url);
+      });
+      historyAudioUrlsRef.current = {};
       if (toastTimerRef.current) {
         window.clearTimeout(toastTimerRef.current);
       }
@@ -209,6 +262,9 @@ export function App() {
           clean_markdown: draftConfig.clean_markdown,
           strip_stage_directions: draftConfig.strip_stage_directions,
           max_text_length: draftConfig.max_text_length,
+          allow_emotion_tags: draftConfig.allow_emotion_tags,
+          emotion_tags_fish_only: draftConfig.emotion_tags_fish_only,
+          tts_provider_id: draftConfig.tts_provider_id,
         });
         setPreview(res);
       } catch {
@@ -223,6 +279,9 @@ export function App() {
     draftConfig.clean_markdown,
     draftConfig.strip_stage_directions,
     draftConfig.max_text_length,
+    draftConfig.allow_emotion_tags,
+    draftConfig.emotion_tags_fish_only,
+    draftConfig.tts_provider_id,
   ]);
 
   const handleToggleEnabled = async (next: boolean) => {
@@ -282,6 +341,8 @@ export function App() {
         clean_markdown: draftConfig.clean_markdown,
         strip_stage_directions: draftConfig.strip_stage_directions,
         max_text_length: draftConfig.max_text_length,
+        allow_emotion_tags: draftConfig.allow_emotion_tags,
+        emotion_tags_fish_only: draftConfig.emotion_tags_fish_only,
       });
       if (!res.ok || !res.audio_base64) {
         throw new Error(res.error || "试听合成失败");
@@ -289,6 +350,10 @@ export function App() {
       if (audioUrlRef.current) {
         URL.revokeObjectURL(audioUrlRef.current);
       }
+      Object.values(historyAudioUrlsRef.current).forEach((url) => {
+        URL.revokeObjectURL(url);
+      });
+      historyAudioUrlsRef.current = {};
       const nextUrl = base64ToBlobUrl(
         res.audio_base64,
         res.mime_type || "audio/ogg"
@@ -338,7 +403,7 @@ export function App() {
     }
   };
 
-  const handleFilterChange = (next: "all" | "failed") => {
+  const handleFilterChange = (next: HistoryFilter) => {
     setHistoryFilter(next);
     void loadHistory(next);
   };
@@ -346,13 +411,146 @@ export function App() {
   const handleClearHistory = async () => {
     setClearingHistory(true);
     try {
-      await apiPost("history/clear", {});
-      setHistoryRecords([]);
-      showToast("ok", "发送账本已清空");
+      const res = await apiPost<{
+        ok: boolean;
+        cleared: number;
+        kept_starred: number;
+        archive_stats?: ArchiveStats;
+      }>("history/clear", { keep_starred: true });
+      Object.values(historyAudioUrlsRef.current).forEach((url) => {
+        URL.revokeObjectURL(url);
+      });
+      historyAudioUrlsRef.current = {};
+      setAudioCache({});
+      setActiveAudioId(null);
+      await loadHistory(historyFilter);
+      if (res.archive_stats) {
+        setArchiveStats(res.archive_stats);
+      }
+      showToast(
+        "ok",
+        res.kept_starred > 0
+          ? `已清空 ${res.cleared} 条普通记录（保留 ${res.kept_starred} 条星标收藏）`
+          : "发送账本与存档语音已清空"
+      );
     } catch (err) {
       showToast("err", err instanceof Error ? err.message : "清空账本失败");
     } finally {
       setClearingHistory(false);
+    }
+  };
+
+  const handleToggleStar = async (rec: HistoryRecord) => {
+    setStarringId(rec.id);
+    try {
+      const res = await apiPost<{
+        ok: boolean;
+        record: HistoryRecord;
+        archive_stats?: ArchiveStats;
+      }>("history/star", { id: rec.id });
+      if (res.archive_stats) {
+        setArchiveStats(res.archive_stats);
+      }
+      await loadHistory(historyFilter);
+      showToast("ok", res.record.starred ? "已星标收藏（清空时自动保留）" : "已取消收藏");
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "收藏操作失败");
+    } finally {
+      setStarringId(null);
+    }
+  };
+
+  const handleDeleteRecord = async (rec: HistoryRecord) => {
+    setDeletingId(rec.id);
+    try {
+      const res = await apiPost<{
+        ok: boolean;
+        archive_stats?: ArchiveStats;
+      }>("history/delete", { id: rec.id });
+      if (historyAudioUrlsRef.current[rec.id]) {
+        URL.revokeObjectURL(historyAudioUrlsRef.current[rec.id]);
+        delete historyAudioUrlsRef.current[rec.id];
+      }
+      setAudioCache((prev) => {
+        const next = { ...prev };
+        delete next[rec.id];
+        return next;
+      });
+      if (activeAudioId === rec.id) {
+        setActiveAudioId(null);
+      }
+      if (res.archive_stats) {
+        setArchiveStats(res.archive_stats);
+      }
+      await loadHistory(historyFilter);
+      showToast("ok", "已删除该条记录与存档音频");
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "删除记录失败");
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const fetchAndCacheHistoryAudio = async (
+    rec: HistoryRecord
+  ): Promise<CachedHistoryAudio> => {
+    const existing = audioCache[rec.id];
+    if (existing) {
+      return existing;
+    }
+    const res = await apiGet<HistoryAudioResponse>("history/audio", {
+      id: rec.id,
+    });
+    if (!res.ok || !res.audio_base64) {
+      throw new Error(res.error || "获取存档语音失败");
+    }
+    const mimeType = res.mime_type || rec.audio_mime_type || "audio/ogg";
+    const url = base64ToBlobUrl(res.audio_base64, mimeType);
+    const cached: CachedHistoryAudio = {
+      url,
+      filename: res.filename || `voice_${rec.id}.${rec.audio_format || "ogg"}`,
+      mimeType,
+      byteSize: res.byte_size || rec.audio_size_bytes || 0,
+    };
+    historyAudioUrlsRef.current[rec.id] = url;
+    setAudioCache((prev) => ({ ...prev, [rec.id]: cached }));
+    return cached;
+  };
+
+  const handleToggleHistoryAudio = async (rec: HistoryRecord) => {
+    if (activeAudioId === rec.id) {
+      setActiveAudioId(null);
+      return;
+    }
+    if (audioCache[rec.id]) {
+      setActiveAudioId(rec.id);
+      return;
+    }
+    setLoadingAudioId(rec.id);
+    try {
+      await fetchAndCacheHistoryAudio(rec);
+      setActiveAudioId(rec.id);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "加载存档语音失败");
+    } finally {
+      setLoadingAudioId(null);
+    }
+  };
+
+  const handleDownloadHistoryAudio = async (rec: HistoryRecord) => {
+    setDownloadingAudioId(rec.id);
+    try {
+      const cached = await fetchAndCacheHistoryAudio(rec);
+      const anchor = document.createElement("a");
+      anchor.href = cached.url;
+      anchor.download = cached.filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "下载语音失败");
+    } finally {
+      setDownloadingAudioId(null);
     }
   };
 
@@ -385,6 +583,7 @@ export function App() {
               onDraftTextChange={setDraftText}
               preview={preview}
               previewLoading={previewLoading}
+              allowEmotionTags={draftConfig.allow_emotion_tags}
               targetUmo={targetUmo}
               onTargetUmoChange={setTargetUmo}
               recentSessions={status?.recent_sessions || []}
@@ -398,6 +597,7 @@ export function App() {
             <RulesCard
               config={draftConfig}
               providers={status?.providers || []}
+              recentSessions={status?.recent_sessions || []}
               dirty={dirty}
               saving={savingConfig}
               onChange={(patch) => {
@@ -411,12 +611,23 @@ export function App() {
           <div className="lg:col-span-5">
             <HistoryLedger
               records={historyRecords}
+              archiveStats={archiveStats}
               filter={historyFilter}
               loading={historyLoading}
               clearing={clearingHistory}
+              audioCache={audioCache}
+              loadingAudioId={loadingAudioId}
+              activeAudioId={activeAudioId}
+              downloadingAudioId={downloadingAudioId}
+              starringId={starringId}
+              deletingId={deletingId}
               onFilterChange={handleFilterChange}
               onRefresh={() => void loadHistory(historyFilter)}
               onClear={handleClearHistory}
+              onToggleAudio={handleToggleHistoryAudio}
+              onDownloadAudio={handleDownloadHistoryAudio}
+              onToggleStar={handleToggleStar}
+              onDeleteRecord={handleDeleteRecord}
             />
           </div>
         </div>

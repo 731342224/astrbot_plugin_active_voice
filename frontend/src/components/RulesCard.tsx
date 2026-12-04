@@ -1,10 +1,17 @@
 import { useState } from "react";
-import { ChevronDown, ChevronRight, Save, SlidersHorizontal } from "lucide-react";
-import type { PluginConfig, TriggerMode, TtsProviderInfo } from "../types";
+import { ChevronDown, ChevronRight, Plus, Save, SlidersHorizontal, X } from "lucide-react";
+import type {
+  PluginConfig,
+  RecentSession,
+  ScopeMode,
+  TriggerMode,
+  TtsProviderInfo,
+} from "../types";
 
 interface RulesCardProps {
   config: PluginConfig;
   providers: TtsProviderInfo[];
+  recentSessions: RecentSession[];
   dirty: boolean;
   saving: boolean;
   onChange: (patch: Partial<PluginConfig>) => void;
@@ -50,6 +57,7 @@ function SwitchRow({ label, hint, checked, onChange }: SwitchRowProps) {
 export function RulesCard({
   config,
   providers,
+  recentSessions,
   dirty,
   saving,
   onChange,
@@ -57,9 +65,34 @@ export function RulesCard({
   onReset,
 }: RulesCardProps) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [umoInput, setUmoInput] = useState("");
 
   const setMode = (mode: TriggerMode) => {
     onChange({ trigger_mode: mode });
+  };
+
+  const setScope = (scope: ScopeMode) => {
+    onChange({ scope_mode: scope });
+  };
+
+  const toggleAllowedUmo = (umo: string) => {
+    const target = umo.trim();
+    if (!target) return;
+    const current = config.allowed_umos || [];
+    if (current.includes(target)) {
+      onChange({ allowed_umos: current.filter((item) => item !== target) });
+    } else {
+      onChange({ allowed_umos: [...current, target] });
+    }
+  };
+
+  const addManualUmo = () => {
+    const trimmed = umoInput.trim();
+    if (!trimmed) return;
+    if (!(config.allowed_umos || []).includes(trimmed)) {
+      onChange({ allowed_umos: [...(config.allowed_umos || []), trimmed] });
+    }
+    setUmoInput("");
   };
 
   return (
@@ -123,6 +156,174 @@ export function RulesCard({
           >
             仅明确要求时触发
           </button>
+        </div>
+      </div>
+
+      {/* Scope control */}
+      <div className="space-y-2">
+        <label className="block text-xs font-medium text-[var(--text-secondary)]">
+          生效范围
+        </label>
+        <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl panel-subtle">
+          {[
+            { id: "all" as ScopeMode, label: "全部会话" },
+            { id: "private_only" as ScopeMode, label: "仅私聊" },
+            { id: "whitelist" as ScopeMode, label: "白名单会话" },
+          ].map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => setScope(opt.id)}
+              className={`min-h-[40px] px-2 rounded-lg text-xs font-medium transition ${
+                config.scope_mode === opt.id
+                  ? "bg-[var(--bg-card)] text-[var(--text-primary)] shadow-sm border border-[var(--border-hairline)]"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        {config.scope_mode === "whitelist" && (
+          <div className="panel-subtle rounded-xl p-3 space-y-2.5 border border-[var(--border-hairline)]">
+            {recentSessions.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  点选最近活跃会话加入 / 移出白名单：
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {recentSessions.map((session) => {
+                    const active = (config.allowed_umos || []).includes(session.umo);
+                    return (
+                      <button
+                        key={session.umo}
+                        type="button"
+                        onClick={() => toggleAllowedUmo(session.umo)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] border transition ${
+                          active
+                            ? "btn-accent border-transparent"
+                            : "bg-[var(--bg-card)] border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {session.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={umoInput}
+                onChange={(e) => setUmoInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    addManualUmo();
+                  }
+                }}
+                placeholder="手动输入会话 UMO，例如 telegram:FriendMessage:123456"
+                className="flex-1 min-h-[38px] rounded-lg px-2.5 text-xs font-mono input-surface"
+              />
+              <button
+                type="button"
+                onClick={addManualUmo}
+                className="min-h-[38px] px-3 rounded-lg panel-card border border-[var(--border-strong)] text-xs font-medium inline-flex items-center gap-1 hover:border-[var(--accent)]"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>添加</span>
+              </button>
+            </div>
+
+            {(config.allowed_umos || []).length > 0 ? (
+              <div className="flex flex-wrap gap-1.5">
+                {config.allowed_umos.map((umo) => (
+                  <span
+                    key={umo}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] font-mono text-[11px]"
+                  >
+                    <span className="truncate max-w-[220px]">{umo}</span>
+                    <button
+                      type="button"
+                      onClick={() => toggleAllowedUmo(umo)}
+                      aria-label={`移除 ${umo}`}
+                      className="text-[var(--text-muted)] hover:text-rose-500"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <div className="text-[11px] text-amber-500">
+                当前白名单为空，所有会话均不会触发 AI 主动发语音。
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Cooldown & daily quota */}
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between text-xs font-medium text-[var(--text-secondary)]">
+          <span>防刷限流护栏</span>
+          <span className="text-[11px] text-[var(--text-muted)]">填 0 表示不限制</span>
+        </div>
+        <div className="grid grid-cols-3 gap-2">
+          <div className="space-y-1">
+            <label className="block text-[11px] text-[var(--text-muted)]">
+              单会话冷却 (秒)
+            </label>
+            <input
+              type="number"
+              min={0}
+              max={86400}
+              value={config.session_cooldown_sec}
+              onChange={(e) =>
+                onChange({
+                  session_cooldown_sec: Math.max(0, Math.min(86400, Number(e.target.value) || 0)),
+                })
+              }
+              className="w-full min-h-[40px] rounded-xl px-2.5 text-xs font-mono input-surface"
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="block text-[11px] text-[var(--text-muted)]">
+              每日次数上限
+            </label>
+            <input
+              type="number"
+              min={0}
+              max={10000}
+              value={config.daily_max_count}
+              onChange={(e) =>
+                onChange({
+                  daily_max_count: Math.max(0, Math.min(10000, Number(e.target.value) || 0)),
+                })
+              }
+              className="w-full min-h-[40px] rounded-xl px-2.5 text-xs font-mono input-surface"
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="block text-[11px] text-[var(--text-muted)]">
+              每日字数上限
+            </label>
+            <input
+              type="number"
+              min={0}
+              max={1000000}
+              value={config.daily_max_chars}
+              onChange={(e) =>
+                onChange({
+                  daily_max_chars: Math.max(0, Math.min(1000000, Number(e.target.value) || 0)),
+                })
+              }
+              className="w-full min-h-[40px] rounded-xl px-2.5 text-xs font-mono input-surface"
+            />
+          </div>
         </div>
       </div>
 
@@ -195,10 +396,24 @@ export function RulesCard({
         />
         <SwitchRow
           label="剥离动作与神态描写"
-          hint="自动移除（轻笑）、*叹气*、[小声] 等括号旁白"
+          hint="自动移除（轻笑）、*叹气*、【害羞】等括号旁白"
           checked={config.strip_stage_directions}
           onChange={(v) => onChange({ strip_stage_directions: v })}
         />
+        <SwitchRow
+          label="允许使用情绪提示词"
+          hint="开启后保留 Fish Audio S3-Pro 自由方括号情绪标签（支持中英文描述，如 [轻柔安抚]、[sighing]）及 7 个局部成对标签（如 <whisper>...</whisper>、<slow>...</slow>），整条不限总数（单处连排最多 3 个）。"
+          checked={config.allow_emotion_tags}
+          onChange={(v) => onChange({ allow_emotion_tags: v })}
+        />
+        {config.allow_emotion_tags && (
+          <SwitchRow
+            label="仅 Fish Audio 生效（防误读保护）"
+            hint="开启后仅在 Fish Audio 提供商下保留情绪标签；切换至其他 TTS 时自动剥离，避免机械念出英文标签。"
+            checked={config.emotion_tags_fish_only}
+            onChange={(v) => onChange({ emotion_tags_fish_only: v })}
+          />
+        )}
         <SwitchRow
           label="强制转为 OGG/Opus 语音气泡"
           hint="Telegram 仅对 OGG/Opus 单声道显示波形气泡"
@@ -300,6 +515,18 @@ export function RulesCard({
 
             <div className="pt-1">
               <SwitchRow
+                label="发送前显示「正在录制语音...」状态"
+                hint="向 Telegram 发送 record_voice 状态心跳，长台词合成期间更有沉浸感"
+                checked={config.send_recording_action}
+                onChange={(v) => onChange({ send_recording_action: v })}
+              />
+              <SwitchRow
+                label="群聊自动引用回复触发消息"
+                hint="在群聊发出语音气泡时自动引用对应消息，避免上下文错位"
+                checked={config.reply_to_in_group}
+                onChange={(v) => onChange({ reply_to_in_group: v })}
+              />
+              <SwitchRow
                 label="缺少 ffmpeg 时降级直发原始音频"
                 hint="开启后在无 ffmpeg 的容器中仍尝试直接发出原音频"
                 checked={config.fallback_send_raw_on_no_ffmpeg}
@@ -310,6 +537,12 @@ export function RulesCard({
                 hint="默认关闭，交给大模型自然切回正常文字回复"
                 checked={config.notify_user_on_failure}
                 onChange={(v) => onChange({ notify_user_on_failure: v })}
+              />
+              <SwitchRow
+                label="在发送账本中保存语音供回放与下载"
+                hint="自动保留最近 30 条及星标收藏的语音文件"
+                checked={config.save_history_audio}
+                onChange={(v) => onChange({ save_history_audio: v })}
               />
             </div>
           </div>

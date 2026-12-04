@@ -18,6 +18,38 @@
     "hint": "ai_autonomous：允许大模型根据情绪氛围与用户需求自主选择发语音（默认）；explicit_only：仅在用户明确要求时调用。",
     "default": "ai_autonomous"
   },
+  "scope_mode": {
+    "description": "语音工具生效范围",
+    "type": "string",
+    "options": ["all", "private_only", "whitelist"],
+    "hint": "all：全部 Telegram 会话；private_only：仅私聊生效，群聊自动拦截；whitelist：仅允许指定 UMO 白名单会话。",
+    "default": "all"
+  },
+  "allowed_umos": {
+    "description": "白名单会话 UMO 列表（仅 scope_mode=whitelist 时生效）",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "hint": "推荐在侧边栏控制台直接点选最近活跃会话加入白名单。",
+    "default": []
+  },
+  "session_cooldown_sec": {
+    "description": "单会话语音冷却时间（秒，0 表示不限制）",
+    "type": "int",
+    "hint": "限制同一个会话两次 AI 主动发语音的最小间隔，防止连续刷语音。",
+    "default": 0
+  },
+  "daily_max_count": {
+    "description": "每日最大语音发送次数（0 表示不限制）",
+    "type": "int",
+    "default": 0
+  },
+  "daily_max_chars": {
+    "description": "每日最大合成字符数（0 表示不限制）",
+    "type": "int",
+    "default": 0
+  },
   "max_text_length": {
     "description": "单次语音最大字符数",
     "type": "int",
@@ -33,7 +65,19 @@
   "strip_stage_directions": {
     "description": "合成前自动移除括号或星号包裹的动作描写",
     "type": "bool",
-    "hint": "例如自动剔除（轻笑）、*叹气*、[小声] 等旁白，避免 TTS 机械念出括号内容。",
+    "hint": "例如自动剔除（轻笑）、*叹气*、【害羞】等旁白，避免 TTS 机械念出括号内容。",
+    "default": true
+  },
+  "allow_emotion_tags": {
+    "description": "允许使用情绪提示词",
+    "type": "bool",
+    "hint": "开启后，语音合成时将保留 Fish Audio S3-Pro 的自由自然语言方括号标签（如 [轻柔安抚]、[sighing]）与 7 个局部成对标签（如 <whisper>...</whisper>、<slow>...</slow>）；账本预览与文字回复仍会自动隐藏这些标签。",
+    "default": true
+  },
+  "emotion_tags_fish_only": {
+    "description": "情绪提示词仅对 Fish Audio 生效（防误读保护）",
+    "type": "bool",
+    "hint": "开启后仅在 Fish Audio 提供商下保留情绪标签；切换至其他 TTS 提供商时自动剥离，避免机械念出英文标签。",
     "default": true
   },
   "advanced": {
@@ -75,11 +119,27 @@
         "type": "bool",
         "default": true
       },
+      "send_recording_action": {
+        "description": "合成与发送期间向 Telegram 展示「正在录制语音...」状态",
+        "type": "bool",
+        "default": true
+      },
+      "reply_to_in_group": {
+        "description": "在群聊发送语音时自动引用回复触发消息",
+        "type": "bool",
+        "default": true
+      },
       "notify_user_on_failure": {
         "description": "发送失败时在聊天窗向用户发出轻提示",
         "type": "bool",
         "hint": "默认关闭，由大模型自动平滑切回正常文字回复。",
         "default": false
+      },
+      "save_history_audio": {
+        "description": "在最近发送账本中保存语音音频供回放与下载",
+        "type": "bool",
+        "hint": "开启后将把最近 30 条及星标收藏的语音存档在插件数据目录。",
+        "default": true
       }
     }
   }

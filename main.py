@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 from collections.abc import MutableMapping
 from dataclasses import dataclass as std_dataclass
-import json
 from pathlib import Path
 import time
 from typing import Any
@@ -17,12 +15,6 @@ from astrbot.api.agents import AstrAgentContext, ContextWrapper
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import Plain, Record
 from astrbot.api.star import Context, Star, StarTools, register
-from astrbot.api.web import json_response, request
-
-try:
-    from astrbot.api.web import error_response
-except ImportError:
-    error_response = None
 
 try:
     from .audio_utils import (
@@ -35,6 +27,13 @@ try:
         probe_ogg_opus_duration_sec,
     )
     from .history_store import HistoryStore
+    from .tg_delivery import (
+        RecordingActionHeartbeat,
+        deliver_voice_bubble,
+        is_group_session,
+        resolve_telegram_target,
+    )
+    from .web_api import ActiveVoiceWebAPI
 except ImportError:
     from audio_utils import (
         AudioManager,
@@ -46,19 +45,33 @@ except ImportError:
         probe_ogg_opus_duration_sec,
     )
     from history_store import HistoryStore
+    from tg_delivery import (
+        RecordingActionHeartbeat,
+        deliver_voice_bubble,
+        is_group_session,
+        resolve_telegram_target,
+    )
+    from web_api import ActiveVoiceWebAPI
 
 
 PLUGIN_NAME = "astrbot_plugin_active_voice"
-PLUGIN_VERSION = "1.0.3"
+PLUGIN_VERSION = "1.0.9"
 MAX_PREVIEW_AUDIO_BYTES = 10 * 1024 * 1024  # 10 MB
 
 BASIC_KEYS = (
     "enabled",
     "tts_provider_id",
     "trigger_mode",
+    "scope_mode",
+    "allowed_umos",
+    "session_cooldown_sec",
+    "daily_max_count",
+    "daily_max_chars",
     "max_text_length",
     "clean_markdown",
     "strip_stage_directions",
+    "allow_emotion_tags",
+    "emotion_tags_fish_only",
 )
 
 ADVANCED_KEYS = (
@@ -68,23 +81,36 @@ ADVANCED_KEYS = (
     "ffmpeg_timeout_sec",
     "max_concurrent_transcodes",
     "fallback_send_raw_on_no_ffmpeg",
+    "send_recording_action",
+    "reply_to_in_group",
     "notify_user_on_failure",
+    "save_history_audio",
 )
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "enabled": True,
     "tts_provider_id": "",
     "trigger_mode": "ai_autonomous",
+    "scope_mode": "all",
+    "allowed_umos": [],
+    "session_cooldown_sec": 0,
+    "daily_max_count": 0,
+    "daily_max_chars": 0,
     "max_text_length": 180,
     "clean_markdown": True,
     "strip_stage_directions": True,
+    "allow_emotion_tags": True,
+    "emotion_tags_fish_only": True,
     "enable_transcode_ogg": True,
     "ffmpeg_path": "ffmpeg",
     "tts_timeout_sec": 30,
     "ffmpeg_timeout_sec": 20,
     "max_concurrent_transcodes": 2,
     "fallback_send_raw_on_no_ffmpeg": True,
+    "send_recording_action": True,
+    "reply_to_in_group": True,
     "notify_user_on_failure": False,
+    "save_history_audio": True,
 }
 
 TOOL_DESC_AI_AUTONOMOUS = (
@@ -95,7 +121,7 @@ TOOL_DESC_AI_AUTONOMOUS = (
     "常规信息问答、长段解释或不需要声音的日常交流请直接用文字回复，不要每句都发语音。\n"
     "2. 口语台词规范：参数 text 必须是自然流畅的口语台词，禁止包含 Markdown 符号、代码块、网址或括号/星号动作旁白。\n"
     "3. 禁止复读：一旦工具返回发送成功，语音气泡就已经送达用户，接下来的文字回复中绝对不要把刚才念过的台词再原样打字重复一遍（可简短接话或只发一条极简确认）。\n"
-    "4. 平滑降级：如果工具返回功能关闭、超长或合成发送失败，请直接用正常文字回复用户，不要暴露内部报错，也不要尝试调用命令行或脚本合成音频。"
+    "4. 平滑降级：如果工具返回功能关闭、限流或合成发送失败，请直接用正常文字回复用户，不要暴露内部报错，也不要尝试调用命令行或脚本合成音频。"
 )
 
 TOOL_DESC_EXPLICIT_ONLY = (
@@ -105,7 +131,16 @@ TOOL_DESC_EXPLICIT_ONLY = (
     "平时请保持纯文字回复。\n"
     "2. 口语台词规范：参数 text 必须是自然流畅的口语台词，禁止包含 Markdown 符号、代码块、网址或括号/星号动作旁白。\n"
     "3. 禁止复读：一旦工具返回发送成功，语音气泡就已经送达用户，接下来的文字回复中绝对不要把刚才念过的台词再原样打字重复一遍。\n"
-    "4. 平滑降级：如果工具返回功能关闭、超长或合成发送失败，请直接用正常文字回复用户，不要暴露内部报错，也不要尝试调用命令行或脚本合成音频。"
+    "4. 平滑降级：如果工具返回功能关闭、限流或合成发送失败，请直接用正常文字回复用户，不要暴露内部报错，也不要尝试调用命令行或脚本合成音频。"
+)
+
+TOOL_EMOTION_GUIDANCE = (
+    "\n5. Fish Audio S3-Pro 语音演技标签规范（两类语法各司其职）：\n"
+    "   - 句级/转折基调 [自然语言描述]：从出现处持续生效到下一个 [...] 或句末，不限固定词表，可直接用中文或英文描述语气、呼吸或停顿（如 [轻柔安抚]、[忍着笑]、[sighing]、[chuckling]、[pause]、[soft, hesitant voice]）。同一位置最多连用 1~2 个，切勿堆砌。\n"
+    "   - 局部精修 <tag>局部词句</tag>：仅作用于包裹的几个字，出标签自动恢复原语气，仅限 7 个官方成对标签（必须严格闭合、不要嵌套）：<whisper>耳语、<soft>轻柔、<slow>放慢、<fast>加快、<emphasis>强调、<stress>重读、<forceful>有力。\n"
+    "   - 示范：[轻柔安抚] 今天已经很辛苦啦，<whisper>乖，早点闭眼睡吧。</whisper>\n"
+    "   - 示范：[chuckling] 我才没偷看呢，[shy] 就是……<slow>稍微有点想你</slow>而已。\n"
+    "   - 红线：表达语气请直接用 [...] 或 <tag>...</tag>，严禁写（轻声）、*叹气*、【害羞】等括号/星号旁白；严禁在发给用户的普通文字回复中输出任何 [...] 或 <...> 标签。"
 )
 
 _PLUGIN_REGISTRY: dict[str, "ActiveVoicePlugin"] = {}
@@ -142,6 +177,23 @@ def _coerce_int(value: Any, default: int, minimum: int, maximum: int) -> int:
     return max(minimum, min(maximum, parsed))
 
 
+def _coerce_umo_list(value: Any) -> list[str]:
+    if isinstance(value, str):
+        raw_items = value.replace("\r", "\n").replace(",", "\n").split("\n")
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = list(value)
+    else:
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw_items:
+        text = str(item or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            out.append(text)
+    return out
+
+
 def _elapsed_ms(start_ns: int) -> int:
     return max(0, int((time.perf_counter_ns() - start_ns) // 1_000_000))
 
@@ -165,57 +217,9 @@ def _extract_provider_id(provider: Any) -> str:
     return ""
 
 
-def _build_record_component(file_path: Path) -> Record:
-    from_fs = getattr(Record, "fromFileSystem", None)
-    if callable(from_fs):
-        return from_fs(str(file_path))
-    return Record(file=str(file_path))
-
-
-def _parse_tg_chat_and_thread(raw_id: str) -> tuple[str | int | None, int | None]:
-    raw = str(raw_id or "").strip()
-    if not raw:
-        return None, None
-    thread_id: int | None = None
-    chat_part = raw
-    if "#" in raw:
-        chat_part, thread_part = raw.split("#", 1)
-        chat_part = chat_part.strip()
-        thread_part = thread_part.strip()
-        if thread_part:
-            try:
-                thread_id = int(thread_part)
-            except ValueError:
-                thread_id = None
-    if not chat_part:
-        return None, thread_id
-    try:
-        return int(chat_part), thread_id
-    except ValueError:
-        return chat_part, thread_id
-
-
 def _is_voice_forbidden_error(exc: Exception) -> bool:
     text = str(exc or "").lower()
     return "voice_messages_forbidden" in text or "voice messages forbidden" in text
-
-
-def _respond_json(payload: dict[str, Any], status_code: int = 200):
-    """Return an AstrBot Web API JSON response without relying on unsupported kwargs."""
-    if status_code == 200:
-        return json_response(payload)
-    try:
-        return json_response(payload, status_code=status_code)
-    except TypeError:
-        if callable(error_response):
-            err_msg = str(
-                payload.get("error") or payload.get("message") or "Request failed"
-            )
-            try:
-                return error_response(err_msg, status_code=status_code)
-            except TypeError:
-                return error_response(err_msg)
-        return json_response(payload)
 
 
 @pydantic_dataclass
@@ -270,6 +274,8 @@ class ActiveVoicePlugin(Star):
         self.data_dir = data_dir
 
         self.history_store = HistoryStore(data_dir=data_dir, max_records=30, max_sessions=20)
+        self._last_voice_ts: dict[str, float] = {}
+
         eff = self.get_effective_config()
         self.audio_manager = AudioManager(
             fallback_dir=data_dir,
@@ -283,20 +289,14 @@ class ActiveVoicePlugin(Star):
             plugin_key=PLUGIN_NAME,
         )
         self.context.add_llm_tools(self._voice_tool)
-        self._register_web_apis()
 
-    def _register_web_apis(self) -> None:
-        routes = [
-            (f"/{PLUGIN_NAME}/status", self.api_status, ["GET"], "Active voice status"),
-            (f"/{PLUGIN_NAME}/config", self.api_config, ["POST"], "Update active voice config"),
-            (f"/{PLUGIN_NAME}/preview-clean", self.api_preview_clean, ["POST"], "Preview cleaned spoken text"),
-            (f"/{PLUGIN_NAME}/test-synthesize", self.api_test_synthesize, ["POST"], "Synthesize preview audio"),
-            (f"/{PLUGIN_NAME}/test-send", self.api_test_send, ["POST"], "Test send voice bubble to session"),
-            (f"/{PLUGIN_NAME}/history", self.api_history, ["GET"], "List voice history ledger"),
-            (f"/{PLUGIN_NAME}/history/clear", self.api_history_clear, ["POST"], "Clear voice history ledger"),
-        ]
-        for route, handler, methods, desc in routes:
-            self.context.register_web_api(route, handler, methods, desc)
+        self.web_api = ActiveVoiceWebAPI(
+            plugin=self,
+            plugin_name=PLUGIN_NAME,
+            plugin_version=PLUGIN_VERSION,
+            max_preview_bytes=MAX_PREVIEW_AUDIO_BYTES,
+        )
+        self.web_api.register_routes(self.context)
 
     def get_effective_config(self) -> dict[str, Any]:
         cfg: Any = self.config if isinstance(self.config, MutableMapping) else {}
@@ -318,13 +318,24 @@ class ActiveVoicePlugin(Star):
         if trigger_mode not in ("ai_autonomous", "explicit_only"):
             trigger_mode = "ai_autonomous"
 
+        scope_mode = str(_pick("scope_mode") or "all").strip()
+        if scope_mode not in ("all", "private_only", "whitelist"):
+            scope_mode = "all"
+
         return {
             "enabled": _coerce_bool(_pick("enabled"), True),
             "tts_provider_id": str(_pick("tts_provider_id") or "").strip(),
             "trigger_mode": trigger_mode,
+            "scope_mode": scope_mode,
+            "allowed_umos": _coerce_umo_list(_pick("allowed_umos")),
+            "session_cooldown_sec": _coerce_int(_pick("session_cooldown_sec"), 0, 0, 86400),
+            "daily_max_count": _coerce_int(_pick("daily_max_count"), 0, 0, 10000),
+            "daily_max_chars": _coerce_int(_pick("daily_max_chars"), 0, 0, 1000000),
             "max_text_length": _coerce_int(_pick("max_text_length"), 180, 10, 1000),
             "clean_markdown": _coerce_bool(_pick("clean_markdown"), True),
             "strip_stage_directions": _coerce_bool(_pick("strip_stage_directions"), True),
+            "allow_emotion_tags": _coerce_bool(_pick("allow_emotion_tags"), True),
+            "emotion_tags_fish_only": _coerce_bool(_pick("emotion_tags_fish_only"), True),
             "enable_transcode_ogg": _coerce_bool(_pick("enable_transcode_ogg", True), True),
             "ffmpeg_path": (str(_pick("ffmpeg_path", True) or "ffmpeg").strip() or "ffmpeg"),
             "tts_timeout_sec": _coerce_int(_pick("tts_timeout_sec", True), 30, 3, 180),
@@ -335,8 +346,17 @@ class ActiveVoicePlugin(Star):
             "fallback_send_raw_on_no_ffmpeg": _coerce_bool(
                 _pick("fallback_send_raw_on_no_ffmpeg", True), True
             ),
+            "send_recording_action": _coerce_bool(
+                _pick("send_recording_action", True), True
+            ),
+            "reply_to_in_group": _coerce_bool(
+                _pick("reply_to_in_group", True), True
+            ),
             "notify_user_on_failure": _coerce_bool(
                 _pick("notify_user_on_failure", True), False
+            ),
+            "save_history_audio": _coerce_bool(
+                _pick("save_history_audio", True), True
             ),
         }
 
@@ -355,10 +375,25 @@ class ActiveVoicePlugin(Star):
         if trigger_mode not in ("ai_autonomous", "explicit_only"):
             raise ValueError("trigger_mode must be 'ai_autonomous' or 'explicit_only'")
 
+        scope_mode = str(merged.get("scope_mode") or "all").strip()
+        if scope_mode not in ("all", "private_only", "whitelist"):
+            raise ValueError("scope_mode must be 'all', 'private_only', or 'whitelist'")
+
         normalized = {
             "enabled": _coerce_bool(merged["enabled"], current["enabled"]),
             "tts_provider_id": str(merged.get("tts_provider_id") or "").strip(),
             "trigger_mode": trigger_mode,
+            "scope_mode": scope_mode,
+            "allowed_umos": _coerce_umo_list(merged.get("allowed_umos")),
+            "session_cooldown_sec": _coerce_int(
+                merged["session_cooldown_sec"], current["session_cooldown_sec"], 0, 86400
+            ),
+            "daily_max_count": _coerce_int(
+                merged["daily_max_count"], current["daily_max_count"], 0, 10000
+            ),
+            "daily_max_chars": _coerce_int(
+                merged["daily_max_chars"], current["daily_max_chars"], 0, 1000000
+            ),
             "max_text_length": _coerce_int(
                 merged["max_text_length"], current["max_text_length"], 10, 1000
             ),
@@ -367,6 +402,12 @@ class ActiveVoicePlugin(Star):
             ),
             "strip_stage_directions": _coerce_bool(
                 merged["strip_stage_directions"], current["strip_stage_directions"]
+            ),
+            "allow_emotion_tags": _coerce_bool(
+                merged["allow_emotion_tags"], current["allow_emotion_tags"]
+            ),
+            "emotion_tags_fish_only": _coerce_bool(
+                merged["emotion_tags_fish_only"], current["emotion_tags_fish_only"]
             ),
             "enable_transcode_ogg": _coerce_bool(
                 merged["enable_transcode_ogg"], current["enable_transcode_ogg"]
@@ -390,8 +431,17 @@ class ActiveVoicePlugin(Star):
                 merged["fallback_send_raw_on_no_ffmpeg"],
                 current["fallback_send_raw_on_no_ffmpeg"],
             ),
+            "send_recording_action": _coerce_bool(
+                merged["send_recording_action"], current["send_recording_action"]
+            ),
+            "reply_to_in_group": _coerce_bool(
+                merged["reply_to_in_group"], current["reply_to_in_group"]
+            ),
             "notify_user_on_failure": _coerce_bool(
                 merged["notify_user_on_failure"], current["notify_user_on_failure"]
+            ),
+            "save_history_audio": _coerce_bool(
+                merged["save_history_audio"], current["save_history_audio"]
             ),
         }
 
@@ -413,11 +463,96 @@ class ActiveVoicePlugin(Star):
         self._voice_tool.description = self._build_tool_description(normalized)
         return self.get_effective_config()
 
+    @staticmethod
+    def _is_fish_audio_provider(provider: Any = None, provider_id: str = "") -> bool:
+        tokens: list[str] = [str(provider_id or "")]
+        if isinstance(provider, dict):
+            tokens.extend(
+                [
+                    str(provider.get("id") or ""),
+                    str(provider.get("type") or ""),
+                    str(provider.get("model") or ""),
+                    str(provider.get("provider") or ""),
+                ]
+            )
+        elif provider is not None:
+            tokens.append(type(provider).__name__)
+            try:
+                meta_attr = getattr(provider, "meta", None)
+                meta = meta_attr() if callable(meta_attr) else meta_attr
+                if meta is not None:
+                    tokens.extend(
+                        [
+                            str(getattr(meta, "id", "") or ""),
+                            str(getattr(meta, "type", "") or ""),
+                            str(getattr(meta, "model", "") or ""),
+                        ]
+                    )
+            except Exception:
+                pass
+            cfg = getattr(provider, "provider_config", None)
+            if isinstance(cfg, dict):
+                tokens.extend(
+                    [
+                        str(cfg.get("id") or ""),
+                        str(cfg.get("type") or ""),
+                        str(cfg.get("provider") or ""),
+                        str(cfg.get("model") or ""),
+                    ]
+                )
+        return any("fish" in token.lower() for token in tokens if token)
+
+    def _should_keep_emotion_tags(
+        self,
+        cfg: dict[str, Any],
+        *,
+        provider: Any = None,
+        provider_id: str = "",
+        allow_override: bool | None = None,
+        fish_only_override: bool | None = None,
+    ) -> tuple[bool, str]:
+        allow = cfg["allow_emotion_tags"] if allow_override is None else allow_override
+        if not allow:
+            return False, ""
+        fish_only = (
+            cfg["emotion_tags_fish_only"]
+            if fish_only_override is None
+            else fish_only_override
+        )
+        if not fish_only:
+            return True, ""
+
+        if provider is not None or provider_id:
+            if self._is_fish_audio_provider(provider, provider_id):
+                return True, ""
+            label = provider_id or "当前 TTS"
+            return False, f"当前所选 TTS ({label}) 非 Fish Audio，已自动剥离情绪标签以防误读"
+
+        providers = self._list_tts_providers()
+        if any(self._is_fish_audio_provider(p, p.get("id", "")) for p in providers):
+            return True, ""
+        return False, "未检测到 Fish Audio 提供商，已自动剥离情绪标签以防误读"
+
     def _build_tool_description(self, cfg: dict[str, Any] | None = None) -> str:
         eff = cfg or self.get_effective_config()
-        if eff.get("trigger_mode") == "explicit_only":
-            return TOOL_DESC_EXPLICIT_ONLY
-        return TOOL_DESC_AI_AUTONOMOUS
+        base = (
+            TOOL_DESC_EXPLICIT_ONLY
+            if eff.get("trigger_mode") == "explicit_only"
+            else TOOL_DESC_AI_AUTONOMOUS
+        )
+        bound_id = str(eff.get("tts_provider_id") or "")
+        bound_provider = None
+        if bound_id:
+            for item in self._list_tts_providers():
+                if item.get("id") == bound_id:
+                    bound_provider = item
+                    break
+        keep_tags, _ = self._should_keep_emotion_tags(
+            eff, provider=bound_provider, provider_id=bound_id
+        )
+        if keep_tags:
+            return base + TOOL_EMOTION_GUIDANCE
+        return base
 
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def _observe_active_session(self, event: AstrMessageEvent) -> None:
@@ -539,6 +674,7 @@ class ActiveVoicePlugin(Star):
             event=event,
             umo=umo,
             enforce_enabled=True,
+            enforce_guards=True,
         )
         return result.message
 
@@ -555,113 +691,60 @@ class ActiveVoicePlugin(Star):
         except Exception as exc:
             logger.debug(f"[{PLUGIN_NAME}] notify_user_on_failure skipped: {exc}")
 
-    def _resolve_telegram_target(
+    def _check_runtime_guards(
         self,
+        cfg: dict[str, Any],
         event: AstrMessageEvent | None,
         target_umo: str,
-    ) -> tuple[Any | None, str | int | None, int | None]:
-        """Resolve (tg_client, chat_id, message_thread_id) for direct send_voice."""
-        umo_str = str(target_umo or "").strip()
-        is_tg = umo_str.lower().startswith("telegram")
-        if not is_tg and event is not None:
-            get_plat = getattr(event, "get_platform_name", None)
-            if callable(get_plat) and str(get_plat() or "").lower() == "telegram":
-                is_tg = True
-        if not is_tg:
-            return None, None, None
+        spoken_length: int,
+    ) -> tuple[str, str, str] | None:
+        """Evaluate scope, per-session cooldown and daily quota guards."""
+        scope = cfg["scope_mode"]
+        if scope == "private_only" and is_group_session(event, target_umo):
+            return (
+                "scope_private_only",
+                "当前语音工具配置为仅私聊生效，群聊请改用文字回复。",
+                "当前仅允许私聊发送语音",
+            )
+        if scope == "whitelist":
+            if not target_umo or target_umo not in cfg["allowed_umos"]:
+                return (
+                    "scope_not_whitelisted",
+                    "当前会话不在主动语音白名单中，请改用正常文字回复。",
+                    f"会话不在白名单：{target_umo or '(empty)'}",
+                )
 
-        chat_id: str | int | None = None
-        thread_id: int | None = None
+        cooldown = cfg["session_cooldown_sec"]
+        if cooldown > 0 and target_umo:
+            last_ts = self._last_voice_ts.get(target_umo)
+            if last_ts is not None:
+                elapsed = time.monotonic() - last_ts
+                if elapsed < cooldown:
+                    remain = max(1, int(round(cooldown - elapsed)))
+                    return (
+                        "cooldown_active",
+                        f"语音冷却中（剩余约 {remain} 秒），请先直接用文字回复用户。",
+                        f"单会话冷却中（{remain}s）",
+                    )
 
-        if event is not None:
-            for attr in ("get_group_id", "get_sender_id"):
-                getter = getattr(event, attr, None)
-                if callable(getter):
-                    raw = str(getter() or "").strip()
-                    if raw:
-                        chat_id, thread_id = _parse_tg_chat_and_thread(raw)
-                        if chat_id is not None:
-                            break
-            client = getattr(event, "client", None)
-            if client is not None and callable(getattr(client, "send_voice", None)) and chat_id is not None:
-                return client, chat_id, thread_id
+        max_count = cfg["daily_max_count"]
+        max_chars = cfg["daily_max_chars"]
+        if max_count > 0 or max_chars > 0:
+            usage = self.history_store.get_today_usage()
+            if max_count > 0 and usage["count"] >= max_count:
+                return (
+                    "daily_count_limit",
+                    f"今日主动语音次数已达上限（{usage['count']}/{max_count} 次），请改用文字回复。",
+                    f"已达今日发送次数上限 {usage['count']}/{max_count}",
+                )
+            if max_chars > 0 and (usage["chars"] + spoken_length) > max_chars:
+                return (
+                    "daily_chars_limit",
+                    f"今日语音字符额度不足（已用 {usage['chars']}/{max_chars} 字），请改用文字回复。",
+                    f"超出今日字符上限 {usage['chars']}+{spoken_length}/{max_chars}",
+                )
 
-        parts = umo_str.split(":", 2)
-        platform_id = parts[0] if len(parts) >= 1 else ""
-        if chat_id is None and len(parts) == 3:
-            chat_id, thread_id = _parse_tg_chat_and_thread(parts[2])
-
-        if chat_id is None:
-            return None, None, None
-
-        candidates: list[Any] = []
-        get_plat_fn = getattr(self.context, "get_platform", None)
-        if callable(get_plat_fn) and platform_id:
-            try:
-                inst = get_plat_fn(platform_id)
-                if inst is not None:
-                    candidates.append(inst)
-            except Exception:
-                pass
-
-        pm = getattr(self.context, "platform_manager", None)
-        if pm is not None:
-            get_insts = getattr(pm, "get_insts", None)
-            if callable(get_insts):
-                try:
-                    for inst in get_insts() or []:
-                        candidates.append(inst)
-                except Exception:
-                    pass
-
-        for inst in candidates:
-            meta_fn = getattr(inst, "meta", None)
-            inst_pid = ""
-            inst_pname = ""
-            try:
-                meta = meta_fn() if callable(meta_fn) else meta_fn
-                if meta is not None:
-                    inst_pid = str(getattr(meta, "id", "") or "")
-                    inst_pname = str(getattr(meta, "name", "") or "").lower()
-            except Exception:
-                pass
-
-            if platform_id and inst_pid and inst_pid != platform_id and inst_pname != "telegram":
-                continue
-
-            client = getattr(inst, "client", None)
-            if client is not None and callable(getattr(client, "send_voice", None)):
-                return client, chat_id, thread_id
-
-        return None, None, None
-
-    async def _deliver_voice_bubble(
-        self,
-        *,
-        final_path: Path,
-        is_ogg_opus: bool,
-        event: AstrMessageEvent | None,
-        target_umo: str,
-    ) -> None:
-        tg_client, chat_id, thread_id = self._resolve_telegram_target(event, target_umo)
-        if tg_client is not None and chat_id is not None and is_ogg_opus:
-            duration_sec = probe_ogg_opus_duration_sec(final_path)
-            send_kwargs: dict[str, Any] = {}
-            if duration_sec is not None:
-                send_kwargs["duration"] = duration_sec
-            if thread_id is not None:
-                send_kwargs["message_thread_id"] = thread_id
-            with final_path.open("rb") as fh:
-                await tg_client.send_voice(chat_id=chat_id, voice=fh, **send_kwargs)
-            return
-
-        chain = MessageChain([_build_record_component(final_path)])
-        if event is not None:
-            await event.send(chain)
-        elif target_umo:
-            await self.context.send_message(target_umo, chain)
-        else:
-            raise ValueError("缺少目标会话 event 或 umo")
+        return None
 
     async def _synthesize_and_send(
         self,
@@ -671,6 +754,7 @@ class ActiveVoicePlugin(Star):
         event: AstrMessageEvent | None = None,
         umo: str = "",
         enforce_enabled: bool = True,
+        enforce_guards: bool = True,
     ) -> PipelineResult:
         total_start = time.perf_counter_ns()
         cfg = self.get_effective_config()
@@ -688,6 +772,10 @@ class ActiveVoicePlugin(Star):
         audio_format = ""
         degraded = False
         degraded_reason = ""
+        archive_source_path: Path | None = None
+        archive_mime_type = ""
+        archive_duration_sec: int | None = None
+        used_emotion_tags: list[str] = []
 
         def _record_and_return(
             ok: bool,
@@ -712,6 +800,10 @@ class ActiveVoicePlugin(Star):
                 send_ms=send_ms,
                 transcoded=transcoded,
                 audio_format=audio_format,
+                audio_source_path=archive_source_path if cfg["save_history_audio"] else None,
+                audio_mime_type=archive_mime_type,
+                audio_duration_sec=archive_duration_sec,
+                emotion_tags=used_emotion_tags,
             )
             return PipelineResult(
                 ok=ok,
@@ -737,6 +829,7 @@ class ActiveVoicePlugin(Star):
                 clean_markdown=cfg["clean_markdown"],
                 strip_stage_directions=cfg["strip_stage_directions"],
                 max_text_length=cfg["max_text_length"],
+                allow_emotion_tags=cfg["allow_emotion_tags"],
             )
             if cleaned.is_empty:
                 return _record_and_return(
@@ -753,8 +846,25 @@ class ActiveVoicePlugin(Star):
                     status="failed",
                     error_code="text_too_long",
                     error_message=f"台词 {cleaned.cleaned_length}/{cleaned.max_length} 字超限",
-                    logged_text=cleaned.cleaned_text,
+                    logged_text=cleaned.spoken_text or cleaned.cleaned_text,
                 )
+
+            spoken_log = cleaned.spoken_text or cleaned.cleaned_text
+
+            if enforce_guards:
+                blocked = self._check_runtime_guards(
+                    cfg, event, target_umo, cleaned.cleaned_length
+                )
+                if blocked is not None:
+                    err_code, llm_msg, log_msg = blocked
+                    return _record_and_return(
+                        False,
+                        llm_msg,
+                        status="blocked",
+                        error_code=err_code,
+                        error_message=log_msg,
+                        logged_text=spoken_log,
+                    )
 
             # Step 2: Dual-level TTS provider resolution
             try:
@@ -768,469 +878,252 @@ class ActiveVoicePlugin(Star):
                     status="failed",
                     error_code="tts_not_found",
                     error_message=str(exc),
-                    logged_text=cleaned.cleaned_text,
+                    logged_text=spoken_log,
                 )
 
-            # Step 3: Async TTS synthesis with timeout guard
-            tts_start = time.perf_counter_ns()
-            try:
-                audio_result = await asyncio.wait_for(
-                    provider.get_audio(cleaned.cleaned_text),
-                    timeout=cfg["tts_timeout_sec"],
-                )
-            except asyncio.TimeoutError:
-                tts_ms = _elapsed_ms(tts_start)
-                await self._maybe_notify_user(cfg, event, "语音合成超时，我先发文字给你。")
-                return _record_and_return(
-                    False,
-                    "语音合成超时，请直接改用正常文字回复。",
-                    status="failed",
-                    error_code="tts_timeout",
-                    error_message=f"TTS 合成超过 {cfg['tts_timeout_sec']}s 超时",
-                    logged_text=cleaned.cleaned_text,
-                )
-            except Exception as exc:
-                tts_ms = _elapsed_ms(tts_start)
-                logger.warning(f"[{PLUGIN_NAME}] TTS synthesis failed: {exc}")
-                await self._maybe_notify_user(cfg, event, "语音合成失败，我先发文字给你。")
-                return _record_and_return(
-                    False,
-                    "语音合成暂时失败，请直接改用正常文字回复。",
-                    status="failed",
-                    error_code="tts_error",
-                    error_message=str(exc),
-                    logged_text=cleaned.cleaned_text,
-                )
-            tts_ms = _elapsed_ms(tts_start)
+            keep_tags, _ = self._should_keep_emotion_tags(
+                cfg, provider=provider, provider_id=resolved_id
+            )
+            tts_text = cleaned.cleaned_text if keep_tags else spoken_log
+            used_emotion_tags = list(cleaned.preserved_emotion_tags) if keep_tags else []
 
-            if not audio_result:
-                return _record_and_return(
-                    False,
-                    "TTS 未返回有效音频文件路径，请改用正常文字回复。",
-                    status="failed",
-                    error_code="tts_empty_output",
-                    error_message="TTS 返回空路径",
-                    logged_text=cleaned.cleaned_text,
-                )
+            resolved_tg = resolve_telegram_target(self.context, event, target_umo)
+            tg_client, chat_id, thread_id, _ = resolved_tg
 
-            raw_audio_path = Path(str(audio_result))
-            if not raw_audio_path.exists() or raw_audio_path.stat().st_size == 0:
-                return _record_and_return(
-                    False,
-                    "TTS 生成的音频文件不存在或为空，请改用正常文字回复。",
-                    status="failed",
-                    error_code="tts_empty_output",
-                    error_message=f"音频文件不存在或为空: {raw_audio_path}",
-                    logged_text=cleaned.cleaned_text,
-                )
-
-            probe = detect_audio_format(raw_audio_path)
-            final_path = raw_audio_path
-            audio_format = probe.fmt
-            final_is_ogg_opus = probe.is_ogg_opus
-
-            # Step 4: Async OGG/Opus transcode under semaphore & timeout
-            if cfg["enable_transcode_ogg"] and not probe.is_ogg_opus:
-                tc_start = time.perf_counter_ns()
+            async with RecordingActionHeartbeat(
+                tg_client,
+                chat_id,
+                thread_id,
+                enabled=cfg["send_recording_action"],
+            ):
+                # Step 3: Async TTS synthesis with timeout guard
+                tts_start = time.perf_counter_ns()
                 try:
-                    transcoded_path = await self.audio_manager.transcode_to_ogg_opus(
-                        raw_audio_path,
-                        ffmpeg_path=cfg["ffmpeg_path"],
-                        timeout_sec=cfg["ffmpeg_timeout_sec"],
+                    audio_result = await asyncio.wait_for(
+                        provider.get_audio(tts_text),
+                        timeout=cfg["tts_timeout_sec"],
                     )
-                    transcode_ms = _elapsed_ms(tc_start)
-                    final_path = transcoded_path
-                    transcoded = True
-                    audio_format = "ogg"
-                    final_is_ogg_opus = True
-                except FfmpegMissingError as exc:
-                    transcode_ms = _elapsed_ms(tc_start)
-                    if cfg["fallback_send_raw_on_no_ffmpeg"]:
-                        degraded = True
-                        degraded_reason = (
-                            f"未检测到 ffmpeg 或 PyAV，已降级发送原始 {probe.fmt.upper()} 音频"
-                            "（Telegram 客户端可能将其显示为文件而非语音气泡）"
+                except asyncio.TimeoutError:
+                    tts_ms = _elapsed_ms(tts_start)
+                    await self._maybe_notify_user(cfg, event, "语音合成超时，我先发文字给你。")
+                    return _record_and_return(
+                        False,
+                        "语音合成超时，请直接改用正常文字回复。",
+                        status="failed",
+                        error_code="tts_timeout",
+                        error_message=f"TTS 合成超过 {cfg['tts_timeout_sec']}s 超时",
+                        logged_text=spoken_log,
+                    )
+                except Exception as exc:
+                    tts_ms = _elapsed_ms(tts_start)
+                    logger.warning(f"[{PLUGIN_NAME}] TTS synthesis failed: {exc}")
+                    await self._maybe_notify_user(cfg, event, "语音合成失败，我先发文字给你。")
+                    return _record_and_return(
+                        False,
+                        "语音合成暂时失败，请直接改用正常文字回复。",
+                        status="failed",
+                        error_code="tts_error",
+                        error_message=str(exc),
+                        logged_text=spoken_log,
+                    )
+                tts_ms = _elapsed_ms(tts_start)
+
+                if not audio_result:
+                    return _record_and_return(
+                        False,
+                        "TTS 未返回有效音频文件路径，请改用正常文字回复。",
+                        status="failed",
+                        error_code="tts_empty_output",
+                        error_message="TTS 返回空路径",
+                        logged_text=spoken_log,
+                    )
+
+                raw_audio_path = Path(str(audio_result))
+                if not raw_audio_path.exists() or raw_audio_path.stat().st_size == 0:
+                    return _record_and_return(
+                        False,
+                        "TTS 生成的音频文件不存在或为空，请改用正常文字回复。",
+                        status="failed",
+                        error_code="tts_empty_output",
+                        error_message=f"音频文件不存在或为空: {raw_audio_path}",
+                        logged_text=spoken_log,
+                    )
+
+                probe = detect_audio_format(raw_audio_path)
+                final_path = raw_audio_path
+                audio_format = probe.fmt
+                final_is_ogg_opus = probe.is_ogg_opus
+                archive_source_path = raw_audio_path
+                archive_mime_type = probe.mime_type
+
+                # Step 4: Async OGG/Opus transcode under semaphore & timeout
+                if cfg["enable_transcode_ogg"] and not probe.is_ogg_opus:
+                    tc_start = time.perf_counter_ns()
+                    try:
+                        transcoded_path = await self.audio_manager.transcode_to_ogg_opus(
+                            raw_audio_path,
+                            ffmpeg_path=cfg["ffmpeg_path"],
+                            timeout_sec=cfg["ffmpeg_timeout_sec"],
                         )
-                        logger.warning(
-                            f"[{PLUGIN_NAME}] ffmpeg/PyAV missing, falling back to raw audio ({probe.fmt})"
-                        )
-                    else:
-                        await self._maybe_notify_user(cfg, event, "语音转码工具不可用，已切回文字。")
+                        transcode_ms = _elapsed_ms(tc_start)
+                        final_path = transcoded_path
+                        transcoded = True
+                        audio_format = "ogg"
+                        final_is_ogg_opus = True
+                        archive_source_path = transcoded_path
+                        archive_mime_type = "audio/ogg"
+                    except FfmpegMissingError as exc:
+                        transcode_ms = _elapsed_ms(tc_start)
+                        if cfg["fallback_send_raw_on_no_ffmpeg"]:
+                            degraded = True
+                            degraded_reason = (
+                                f"未检测到 ffmpeg 或 PyAV，已降级发送原始 {probe.fmt.upper()} 音频"
+                                "（Telegram 客户端可能将其显示为文件而非语音气泡）"
+                            )
+                            logger.warning(
+                                f"[{PLUGIN_NAME}] ffmpeg/PyAV missing, falling back to raw audio ({probe.fmt})"
+                            )
+                        else:
+                            await self._maybe_notify_user(cfg, event, "语音转码工具不可用，已切回文字。")
+                            return _record_and_return(
+                                False,
+                                "系统缺少 ffmpeg 转码环境，请改用正常文字回复。",
+                                status="failed",
+                                error_code="ffmpeg_missing",
+                                error_message=str(exc),
+                                logged_text=spoken_log,
+                            )
+                    except TranscodeTimeoutError as exc:
+                        transcode_ms = _elapsed_ms(tc_start)
+                        await self._maybe_notify_user(cfg, event, "语音转码超时，我先发文字给你。")
                         return _record_and_return(
                             False,
-                            "系统缺少 ffmpeg 转码环境，请改用正常文字回复。",
+                            "语音转码超时，请直接改用正常文字回复。",
                             status="failed",
-                            error_code="ffmpeg_missing",
+                            error_code="ffmpeg_timeout",
                             error_message=str(exc),
-                            logged_text=cleaned.cleaned_text,
+                            logged_text=spoken_log,
                         )
-                except TranscodeTimeoutError as exc:
-                    transcode_ms = _elapsed_ms(tc_start)
-                    await self._maybe_notify_user(cfg, event, "语音转码超时，我先发文字给你。")
-                    return _record_and_return(
-                        False,
-                        "语音转码超时，请直接改用正常文字回复。",
-                        status="failed",
-                        error_code="ffmpeg_timeout",
-                        error_message=str(exc),
-                        logged_text=cleaned.cleaned_text,
-                    )
-                except TranscodeError as exc:
-                    transcode_ms = _elapsed_ms(tc_start)
-                    logger.warning(f"[{PLUGIN_NAME}] ffmpeg transcode failed: {exc}")
-                    await self._maybe_notify_user(cfg, event, "语音转码失败，我先发文字给你。")
-                    return _record_and_return(
-                        False,
-                        "语音转码失败，请直接改用正常文字回复。",
-                        status="failed",
-                        error_code="ffmpeg_error",
-                        error_message=str(exc),
-                        logged_text=cleaned.cleaned_text,
-                    )
+                    except TranscodeError as exc:
+                        transcode_ms = _elapsed_ms(tc_start)
+                        logger.warning(f"[{PLUGIN_NAME}] ffmpeg transcode failed: {exc}")
+                        await self._maybe_notify_user(cfg, event, "语音转码失败，我先发文字给你。")
+                        return _record_and_return(
+                            False,
+                            "语音转码失败，请直接改用正常文字回复。",
+                            status="failed",
+                            error_code="ffmpeg_error",
+                            error_message=str(exc),
+                            logged_text=spoken_log,
+                        )
 
-            # Step 5: Send native Telegram voice bubble or Record component
-            send_start = time.perf_counter_ns()
-            try:
-                await self._deliver_voice_bubble(
-                    final_path=final_path,
-                    is_ogg_opus=final_is_ogg_opus,
-                    event=event,
-                    target_umo=target_umo,
-                )
-            except Exception as exc:
+                if final_is_ogg_opus and final_path.exists():
+                    archive_duration_sec = probe_ogg_opus_duration_sec(final_path)
+
+                # Step 5: Send native Telegram voice bubble or Record component
+                send_start = time.perf_counter_ns()
+                try:
+                    await deliver_voice_bubble(
+                        context=self.context,
+                        message_chain_cls=MessageChain,
+                        record_cls=Record,
+                        final_path=final_path,
+                        is_ogg_opus=final_is_ogg_opus,
+                        event=event,
+                        target_umo=target_umo,
+                        reply_to_in_group=cfg["reply_to_in_group"],
+                        resolved_target=resolved_tg,
+                    )
+                except Exception as exc:
+                    send_ms = _elapsed_ms(send_start)
+                    if _is_voice_forbidden_error(exc):
+                        await self._maybe_notify_user(
+                            cfg,
+                            event,
+                            "对方在 Telegram 隐私设置中限制了语音消息接收，我改用文字回复你。",
+                        )
+                        return _record_and_return(
+                            False,
+                            "发送失败：对方 Telegram 隐私设置禁止接收语音消息（Voice_messages_forbidden）。请直接用文字回复，不要再尝试发送语音。",
+                            status="failed",
+                            error_code="Voice_messages_forbidden",
+                            error_message="对方 Telegram 隐私设置禁止接收语音消息 (Voice_messages_forbidden)",
+                            logged_text=spoken_log,
+                        )
+                    logger.warning(f"[{PLUGIN_NAME}] Failed to send voice bubble: {exc}")
+                    await self._maybe_notify_user(cfg, event, "语音消息发送失败，我先用文字回复。")
+                    return _record_and_return(
+                        False,
+                        "语音消息发送失败，请直接用正常文字回复。",
+                        status="failed",
+                        error_code="send_error",
+                        error_message=str(exc),
+                        logged_text=spoken_log,
+                    )
                 send_ms = _elapsed_ms(send_start)
-                if _is_voice_forbidden_error(exc):
-                    await self._maybe_notify_user(
-                        cfg,
-                        event,
-                        "对方在 Telegram 隐私设置中限制了语音消息接收，我改用文字回复你。",
-                    )
-                    return _record_and_return(
-                        False,
-                        "发送失败：对方 Telegram 隐私设置禁止接收语音消息（Voice_messages_forbidden）。请直接用文字回复，不要再尝试发送语音。",
-                        status="failed",
-                        error_code="Voice_messages_forbidden",
-                        error_message="对方 Telegram 隐私设置禁止接收语音消息 (Voice_messages_forbidden)",
-                        logged_text=cleaned.cleaned_text,
-                    )
-                logger.warning(f"[{PLUGIN_NAME}] Failed to send voice bubble: {exc}")
-                await self._maybe_notify_user(cfg, event, "语音消息发送失败，我先用文字回复。")
-                return _record_and_return(
-                    False,
-                    "语音消息发送失败，请直接用正常文字回复。",
-                    status="failed",
-                    error_code="send_error",
-                    error_message=str(exc),
-                    logged_text=cleaned.cleaned_text,
-                )
-            send_ms = _elapsed_ms(send_start)
 
-            # Step 6: Record ledger & return concise receipt
+            # Step 6: Update cooldown/usage, write ledger & return receipt
+            if target_umo:
+                self._last_voice_ts[target_umo] = time.monotonic()
+            self.history_store.record_usage(cleaned.cleaned_length)
+
             receipt = (
                 f"语音气泡已发送成功（{cleaned.cleaned_length}字，"
                 f"{'OGG/Opus' if final_is_ogg_opus else audio_format.upper()}）。"
                 "请勿在后续文字回复中重复念过的台词。"
             )
+            if (
+                source == "llm_tool"
+                and keep_tags
+                and cleaned.stripped_stage_directions
+                and not used_emotion_tags
+            ):
+                receipt += (
+                    "（提示：刚才台词中的括号/星号动作旁白已被自动过滤，"
+                    "下次表达语气请直接用 [...] 或 <whisper>...</whisper> 标签。）"
+                )
             return _record_and_return(
                 True,
                 receipt,
                 status="success",
                 error_code="degraded_raw_audio" if degraded else "",
                 error_message=degraded_reason if degraded else "",
-                logged_text=cleaned.cleaned_text,
+                logged_text=spoken_log,
             )
         finally:
             self.audio_manager.safe_remove_file(transcoded_path, allow_external_temp=True)
             self.audio_manager.safe_remove_file(raw_audio_path, allow_external_temp=True)
 
-    @staticmethod
-    async def _read_json_body() -> dict[str, Any]:
-        json_reader = getattr(request, "json", None)
-        if callable(json_reader):
-            try:
-                data = await json_reader(default={})
-            except TypeError:
-                data = await json_reader()
-            if isinstance(data, dict):
-                return data
-
-        get_json = getattr(request, "get_json", None)
-        if callable(get_json):
-            try:
-                data = await get_json(silent=True)
-                if isinstance(data, dict):
-                    return data
-            except Exception:
-                pass
-
-        data_attr = getattr(request, "data", None)
-        if isinstance(data_attr, (bytes, bytearray)):
-            parsed = json.loads(data_attr.decode("utf-8"))
-            return parsed if isinstance(parsed, dict) else {}
-        if isinstance(data_attr, str) and data_attr.strip():
-            parsed = json.loads(data_attr)
-            return parsed if isinstance(parsed, dict) else {}
-        return {}
-
+    # Delegation wrappers for direct unit/integration testing
     async def api_status(self):
-        try:
-            cfg = self.get_effective_config()
-            providers = self._list_tts_providers()
-            ffmpeg_info = await self.audio_manager.check_ffmpeg(cfg["ffmpeg_path"])
-            temp_info = self.audio_manager.check_temp_dir()
-
-            bound_id = cfg["tts_provider_id"]
-            bound_provider = next((p for p in providers if p["id"] == bound_id), None)
-            if bound_id:
-                provider_state = "ready" if bound_provider is not None else "missing"
-            else:
-                provider_state = "auto_fallback" if providers else "missing"
-
-            return _respond_json(
-                {
-                    "ok": True,
-                    "plugin_name": PLUGIN_NAME,
-                    "plugin_version": PLUGIN_VERSION,
-                    "config": cfg,
-                    "providers": providers,
-                    "provider_status": {
-                        "state": provider_state,
-                        "bound_id": bound_id,
-                        "bound_provider": bound_provider,
-                    },
-                    "ffmpeg": ffmpeg_info,
-                    "temp_dir": temp_info,
-                    "recent_sessions": self.history_store.list_sessions(),
-                }
-            )
-        except Exception as exc:
-            logger.exception(f"[{PLUGIN_NAME}] api_status failed: {exc}")
-            return _respond_json(
-                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
-                status_code=500,
-            )
+        return await self.web_api.api_status()
 
     async def api_config(self):
-        try:
-            body = await self._read_json_body()
-            updated = self.update_config(body)
-            return _respond_json({"ok": True, "config": updated})
-        except ValueError as exc:
-            return _respond_json({"ok": False, "error": str(exc)}, status_code=400)
-        except Exception as exc:
-            logger.exception(f"[{PLUGIN_NAME}] Failed to save config: {exc}")
-            return _respond_json(
-                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
-                status_code=500,
-            )
+        return await self.web_api.api_config()
 
     async def api_preview_clean(self):
-        try:
-            try:
-                body = await self._read_json_body()
-            except Exception:
-                body = {}
-            cfg = self.get_effective_config()
-            text = str(body.get("text") or "")
-            clean_md = _coerce_bool(body.get("clean_markdown"), cfg["clean_markdown"])
-            strip_stage = _coerce_bool(
-                body.get("strip_stage_directions"), cfg["strip_stage_directions"]
-            )
-            max_len = _coerce_int(body.get("max_text_length"), cfg["max_text_length"], 10, 1000)
-
-            result = clean_voice_text(
-                text,
-                clean_markdown=clean_md,
-                strip_stage_directions=strip_stage,
-                max_text_length=max_len,
-            )
-            return _respond_json({"ok": True, **result.to_dict()})
-        except Exception as exc:
-            logger.exception(f"[{PLUGIN_NAME}] api_preview_clean failed: {exc}")
-            return _respond_json(
-                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
-                status_code=500,
-            )
+        return await self.web_api.api_preview_clean()
 
     async def api_test_synthesize(self):
-        try:
-            try:
-                body = await self._read_json_body()
-            except Exception:
-                return _respond_json(
-                    {"ok": False, "error": "Invalid JSON body"},
-                    status_code=400,
-                )
-
-            cfg = self.get_effective_config()
-            raw_text = str(body.get("text") or "")
-            clean_md = _coerce_bool(body.get("clean_markdown"), cfg["clean_markdown"])
-            strip_stage = _coerce_bool(
-                body.get("strip_stage_directions"), cfg["strip_stage_directions"]
-            )
-            max_len = _coerce_int(body.get("max_text_length"), cfg["max_text_length"], 10, 1000)
-            override_pid = body.get("tts_provider_id")
-            if override_pid is not None:
-                override_pid = str(override_pid).strip()
-
-            cleaned = clean_voice_text(
-                raw_text,
-                clean_markdown=clean_md,
-                strip_stage_directions=strip_stage,
-                max_text_length=max_len,
-            )
-            if cleaned.is_empty:
-                return _respond_json(
-                    {"ok": False, "error": "清洗后没有可朗读的口语文本"},
-                    status_code=400,
-                )
-            if cleaned.exceeds_limit:
-                return _respond_json(
-                    {
-                        "ok": False,
-                        "error": f"台词长度为 {cleaned.cleaned_length} 字，超过上限 {cleaned.max_length} 字",
-                    },
-                    status_code=400,
-                )
-
-            try:
-                provider, resolved_id = await self._resolve_tts_provider(
-                    override_provider_id=override_pid
-                )
-            except LookupError as exc:
-                return _respond_json({"ok": False, "error": str(exc)}, status_code=400)
-
-            raw_audio_path: Path | None = None
-            tts_start = time.perf_counter_ns()
-            try:
-                audio_result = await asyncio.wait_for(
-                    provider.get_audio(cleaned.cleaned_text),
-                    timeout=cfg["tts_timeout_sec"],
-                )
-                tts_ms = _elapsed_ms(tts_start)
-                if not audio_result:
-                    return _respond_json(
-                        {"ok": False, "error": "TTS 未返回音频文件路径"},
-                        status_code=502,
-                    )
-
-                raw_audio_path = Path(str(audio_result))
-                if not raw_audio_path.exists() or raw_audio_path.stat().st_size == 0:
-                    return _respond_json(
-                        {"ok": False, "error": "TTS 生成的音频文件不存在或为空"},
-                        status_code=502,
-                    )
-
-                probe = detect_audio_format(raw_audio_path)
-                if probe.size_bytes > MAX_PREVIEW_AUDIO_BYTES:
-                    return _respond_json(
-                        {"ok": False, "error": "试听音频体积超过 10MB 限制"},
-                        status_code=413,
-                    )
-
-                audio_bytes = raw_audio_path.read_bytes()
-                audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
-                return _respond_json(
-                    {
-                        "ok": True,
-                        "audio_base64": audio_b64,
-                        "mime_type": probe.mime_type,
-                        "audio_format": probe.fmt,
-                        "byte_size": len(audio_bytes),
-                        "cleaned_text": cleaned.cleaned_text,
-                        "provider_id": resolved_id,
-                        "tts_ms": tts_ms,
-                    }
-                )
-            except asyncio.TimeoutError:
-                return _respond_json(
-                    {
-                        "ok": False,
-                        "error": f"TTS 合成超过 {cfg['tts_timeout_sec']}s 超时",
-                    },
-                    status_code=504,
-                )
-            except Exception as exc:
-                logger.warning(f"[{PLUGIN_NAME}] Preview synthesize failed: {exc}")
-                return _respond_json({"ok": False, "error": str(exc)}, status_code=500)
-            finally:
-                self.audio_manager.safe_remove_file(raw_audio_path, allow_external_temp=True)
-        except Exception as exc:
-            logger.exception(f"[{PLUGIN_NAME}] api_test_synthesize failed: {exc}")
-            return _respond_json(
-                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
-                status_code=500,
-            )
+        return await self.web_api.api_test_synthesize()
 
     async def api_test_send(self):
-        try:
-            try:
-                body = await self._read_json_body()
-            except Exception:
-                return _respond_json(
-                    {"ok": False, "error": "Invalid JSON body"},
-                    status_code=400,
-                )
-
-            text = str(body.get("text") or "")
-            umo = str(body.get("umo") or "").strip()
-            if not umo:
-                return _respond_json(
-                    {"ok": False, "error": "请先选择或输入目标会话 UMO"},
-                    status_code=400,
-                )
-
-            result = await self._synthesize_and_send(
-                text=text,
-                source="panel_test_send",
-                event=None,
-                umo=umo,
-                enforce_enabled=False,
-            )
-            return _respond_json(
-                {
-                    "ok": result.ok,
-                    "message": result.message,
-                    "error": "" if result.ok else result.message,
-                    "degraded": result.degraded,
-                    "degraded_reason": result.degraded_reason,
-                    "record": result.record,
-                }
-            )
-        except Exception as exc:
-            logger.exception(f"[{PLUGIN_NAME}] api_test_send failed: {exc}")
-            return _respond_json(
-                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
-                status_code=500,
-            )
+        return await self.web_api.api_test_send()
 
     async def api_history(self):
-        try:
-            query = getattr(request, "query", None)
-            status_filter = "all"
-            if query is not None:
-                getter = getattr(query, "get", None)
-                if callable(getter):
-                    status_filter = str(getter("status", "all") or "all")
-            records = self.history_store.list_records(status_filter=status_filter, limit=30)
-            return _respond_json({"ok": True, "records": records})
-        except Exception as exc:
-            logger.exception(f"[{PLUGIN_NAME}] api_history failed: {exc}")
-            return _respond_json(
-                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
-                status_code=500,
-            )
+        return await self.web_api.api_history()
+
+    async def api_history_audio(self):
+        return await self.web_api.api_history_audio()
+
+    async def api_history_star(self):
+        return await self.web_api.api_history_star()
+
+    async def api_history_delete(self):
+        return await self.web_api.api_history_delete()
 
     async def api_history_clear(self):
-        try:
-            cleared = self.history_store.clear()
-            return _respond_json({"ok": True, "cleared": cleared})
-        except Exception as exc:
-            logger.exception(f"[{PLUGIN_NAME}] api_history_clear failed: {exc}")
-            return _respond_json(
-                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
-                status_code=500,
-            )
+        return await self.web_api.api_history_clear()
 
     async def terminate(self) -> None:
         _PLUGIN_REGISTRY.pop(PLUGIN_NAME, None)

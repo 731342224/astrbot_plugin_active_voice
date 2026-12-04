@@ -2,6 +2,59 @@
 
 All notable changes to `astrbot_plugin_active_voice` will be documented in this file.
 
+## [1.0.9] - 2026-12-04
+
+### Fixed
+- **修复 `_conf_schema.json` 中 `ffmpeg_timeout_sec` 缺失 `"type": "int"` 导致的加载崩溃（`KeyError: 'type'`）**：补全 `advanced.items.ffmpeg_timeout_sec` 的 `"type": "int"` 及 `allowed_umos.items` 类型声明，防止 AstrBot v4.30.2 安装或重载插件时抛出异常。
+- **加固 Web API 路由绑定**：`ActiveVoiceWebAPI.register_routes` 统一绑定 `ActiveVoicePlugin` 实例方法（`self.plugin.api_*`），确保重载/卸载周期内处理器所属模块路径一致。
+- **新增 `_conf_schema.json` 完整性单元测试**：递归校验全部顶层及嵌套配置字段必须包含合法 `"type"`、非空 `"description"` 及默认值约束，防止同类配置遗漏回归。
+
+## [1.0.8] - 2026-12-04
+
+### Added
+- **完整适配 Fish Audio S3-Pro 开放域语法与 7 个局部成对标签**：
+  - 句级/转折 `[...]` 标签取消固定 74 词白名单限制，开放支持任意中英文自然语言描述（如 `[轻柔安抚]`、`[voice breaking]`），同时过滤 `[1]` 纯数字脚注与 `[文本](https://...)` 链接，并保留 `(轻笑)`、`*叹气*`、`【害羞】` 舞台旁白剥离兜底。
+  - 完整支持 S3-Pro 官方 7 个局部成对标签（`<whisper>`、`<soft>`、`<emphasis>`、`<stress>`、`<forceful>`、`<slow>`、`<fast>`）；在清理 Markdown/HTML 时优先保护已闭合标签，未闭合标签及杂散 HTML 自动剥离，非 Fish 提供商或关闭开关时自动脱壳并保留内部正文。
+  - **整条不设总量上限**，仅限制同一位置连续堆砌最多 3 个 `[...]` 标签（`DEFAULT_MAX_CONSECUTIVE_EMOTION_TAGS = 3`）。
+- **控制面板工作台成对标签支持与双色高亮**：新增一行 7 个局部成对标签快捷按钮（支持选中文字一键包裹或光标落入标签内部），预览区与账本同步高亮 `[...]` 与 `<tag>...</tag>`。
+- **强化 AI 工具提示词与零成本纠偏**：`TOOL_EMOTION_GUIDANCE` 明确分工 `[自然语言描述]` 与 `<tag>...</tag>` 的用法与双语言示范；当大模型仅输出括号/星号旁白而未用合法标签时，工具返回值附带一句零成本即时提醒。
+
+## [1.0.7] - 2026-12-04
+
+### Improved
+- **情绪标签限流策略升级为「单处连续上限 + 整条放宽」**：在 `audio_utils.py` 中将原有的整条最多 5 个情绪标签改写为单处连续最多保留 3 个标签（`DEFAULT_MAX_CONSECUTIVE_EMOTION_TAGS = 3`，即使中间曾夹杂被过滤的中文括号动作描写也会合并判定连续），同时将整条长语音的总标签安全上限放宽至 12 个（`DEFAULT_MAX_EMOTION_TAGS = 12`），长语音跨句切换多种语气时不再被误裁。
+- **强化 AI 工具情绪提示词规范**：更新 `TOOL_EMOTION_GUIDANCE`，明确禁止大模型在调用语音工具时继续输出 `（轻声）`、`（叹气）`、`*轻笑*` 等中文括号/星号动作旁白，并直接给出对应的英文标签对照（`[soft tone]`、`[sighing]`、`[chuckling]`）与单处最多 1~3 个的摆放约束。
+
+## [1.0.6] - 2026-12-04
+
+### Added
+- **Telegram「正在录制语音...」实时状态心跳**（`send_recording_action`，默认开启）：在 TTS 合成、转码与发送期间自动向目标会话推送 `record_voice` 状态，提升长语音等待沉浸感。
+- **群聊自动引用触发消息**（`reply_to_in_group`，默认开启）：在群聊发送语音气泡时自动附带 `reply_to_message_id`。
+- **防刷冷却与每日配额护栏**：新增单会话冷却时间（`session_cooldown_sec`）、每日最大次数（`daily_max_count`）与每日最大字数（`daily_max_chars`），并在控制台实时展示今日用量。
+- **生效范围控制**：支持在「全部会话 / 仅私聊 / 白名单会话」间切换，白名单支持在控制面板一键勾选最近活跃会话。
+- **账本星标收藏与单条删除**：新增星标收藏按钮与「已收藏」筛选页签，星标语音不受 30 条队列淘汰影响且在清空普通记录时自动保留；支持单条删除记录及对应语音文件。
+- **插件封面**：添加 256x256 标准 `logo.png` 插件图标。
+
+### Refactored
+- 将 Telegram 投递/心跳逻辑拆分为 `tg_delivery.py`，将控制面板 10 个 Web API 路由拆分为 `web_api.py`，大幅精简 `main.py`。
+
+## [1.0.5] - 2026-12-04
+
+### Added
+- **完整适配 Fish Audio S3-Pro 官方情绪与副语言标签**：
+  - 在 `audio_utils.py` 内置全量 74 个官方情绪、语调与副语言白名单（不区分大小写，自动转小写），采用占位符保护防止 `[happy](轻笑)` 被误判为 Markdown 链接，同时仍过滤中文/未知动作旁白。
+  - 新增 `allow_emotion_tags`（允许使用情绪提示词，默认开启）与 `emotion_tags_fish_only`（仅 Fish Audio 生效防误读保护，默认开启），切换非 Fish Audio 提供商时自动剥离英文标签。
+  - 纯口语字数上限统计自动忽略情绪标签字符，并限制单次最多保留 5 个标签以防连续堆砌杂音；开启时工具描述动态引导大模型自然使用情绪标签。
+  - 控制面板「试听与测发工作台」新增一排快捷插入情绪标签芯片与预览标签高亮显示，最近发送账本同步展示当次生效标签。
+
+## [1.0.4] - 2026-12-04
+
+### Added
+- **最近发送账本支持保存语音音频、在线回放与下载**：
+  - `history_store.py` 自动将最近 30 条合成出的语音文件存档至插件数据目录 `history_audio/`，并在记录滚动淘汰或手动清空账本时同步清理磁盘文件。
+  - 新增后端接口 `GET /<plugin>/history/audio` 按记录 ID 安全读取并下发存档音频，同时在高级设置新增 `save_history_audio` 开关（默认开启）。
+  - 控制面板账本每条记录新增「播放语音」（内联播放器，带进度条与时长）与「下载」按钮，并支持长台词「展开全文 / 收起全文」及总存档体积统计。
+
 ## [1.0.3] - 2026-12-04
 
 ### Fixed

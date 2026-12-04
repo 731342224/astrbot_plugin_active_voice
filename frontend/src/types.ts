@@ -1,19 +1,30 @@
 export type TriggerMode = "ai_autonomous" | "explicit_only";
+export type ScopeMode = "all" | "private_only" | "whitelist";
 
 export interface PluginConfig {
   enabled: boolean;
   tts_provider_id: string;
   trigger_mode: TriggerMode;
+  scope_mode: ScopeMode;
+  allowed_umos: string[];
+  session_cooldown_sec: number;
+  daily_max_count: number;
+  daily_max_chars: number;
   max_text_length: number;
   clean_markdown: boolean;
   strip_stage_directions: boolean;
+  allow_emotion_tags: boolean;
+  emotion_tags_fish_only: boolean;
   enable_transcode_ogg: boolean;
   ffmpeg_path: string;
   tts_timeout_sec: number;
   ffmpeg_timeout_sec: number;
   max_concurrent_transcodes: number;
   fallback_send_raw_on_no_ffmpeg: boolean;
+  send_recording_action: boolean;
+  reply_to_in_group: boolean;
   notify_user_on_failure: boolean;
+  save_history_audio: boolean;
 }
 
 export interface TtsProviderInfo {
@@ -52,6 +63,12 @@ export interface RecentSession {
   last_seen: string;
 }
 
+export interface TodayUsage {
+  date: string;
+  count: number;
+  chars: number;
+}
+
 export interface StatusResponse {
   ok: boolean;
   plugin_name: string;
@@ -61,6 +78,7 @@ export interface StatusResponse {
   provider_status: ProviderStatus;
   ffmpeg: FfmpegStatus;
   temp_dir: TempDirStatus;
+  today_usage?: TodayUsage;
   recent_sessions: RecentSession[];
 }
 
@@ -73,6 +91,10 @@ export interface CleanPreviewResponse {
   max_length: number;
   exceeds_limit: boolean;
   is_empty: boolean;
+  spoken_text?: string;
+  preserved_emotion_tags?: string[];
+  emotion_tags_active?: boolean;
+  emotion_tags_blocked_reason?: string;
 }
 
 export interface SynthesizeResponse {
@@ -93,6 +115,7 @@ export interface HistoryRecord {
   source: "llm_tool" | "panel_test_send" | string;
   umo: string;
   text_preview: string;
+  full_text?: string;
   text_length: number;
   provider_id: string;
   status: "success" | "failed" | "blocked" | string;
@@ -104,6 +127,27 @@ export interface HistoryRecord {
   send_ms: number;
   transcoded: boolean;
   audio_format: string;
+  has_audio?: boolean;
+  audio_mime_type?: string;
+  audio_size_bytes?: number;
+  audio_duration_sec?: number | null;
+  emotion_tags?: string[];
+  starred?: boolean;
+}
+
+export interface ArchiveStats {
+  file_count: number;
+  total_bytes: number;
+}
+
+export interface HistoryAudioResponse {
+  ok: boolean;
+  id?: string;
+  audio_base64?: string;
+  mime_type?: string;
+  filename?: string;
+  byte_size?: number;
+  error?: string;
 }
 
 export interface TestSendResponse {

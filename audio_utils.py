@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import importlib.util
 import os
 from pathlib import Path
@@ -15,6 +15,10 @@ import uuid
 
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_MD_LINK_URL_RE = re.compile(
+    r"\[([^\[\]\n]+)\]\(\s*(?:https?://|www\.|mailto:|tg://)[^)\s]+\s*\)",
+    re.IGNORECASE,
+)
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 _URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 
@@ -22,7 +26,7 @@ _STAGE_ASTERISK_RE = re.compile(r"(?<!\*)\*(?!\*)([^*\n]{1,40})(?<!\*)\*(?!\*)")
 _STAGE_PAREN_CN_RE = re.compile(r"（[^（）\n]{1,40}）")
 _STAGE_PAREN_EN_RE = re.compile(r"\([^()\n]{1,40}\)")
 _STAGE_BRACKET_CN_RE = re.compile(r"【[^【】\n]{1,40}】")
-_STAGE_BRACKET_EN_RE = re.compile(r"\[[^\[\]\n]{1,40}\]")
+_STAGE_BRACKET_EN_RE = re.compile(r"\[[^\[\]\n]{1,60}\]")
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$", re.MULTILINE)
@@ -38,6 +42,58 @@ _STRAY_MD_CHARS_RE = re.compile(r"[*_`~]")
 
 _MULTI_NEWLINE_RE = re.compile(r"\s*\n+\s*")
 _MULTI_SPACE_RE = re.compile(r"[ \t\u00a0\u3000]+")
+
+_EMOTION_TAG_CANDIDATE_RE = re.compile(r"\[([^\[\]\n]{1,60})\]")
+_EMOTION_PLACEHOLDER_RE = re.compile(r"\x00EMOTAG(\d+)\x00")
+_ANY_EMOTION_PLACEHOLDER_RE = re.compile(r"\x00EMOTAG\d+\x00")
+_PAIRED_PROSODY_RE = re.compile(
+    r"<\s*(whisper|soft|emphasis|stress|forceful|slow|fast)\s*>([^<>]+?)</\s*\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_PAIRED_OPEN_PLACEHOLDER_RE = re.compile(r"\x00PAIRO(\d+)\x00")
+_PAIRED_CLOSE_PLACEHOLDER_RE = re.compile(r"\x00PAIRC(\d+)\x00")
+_PAIRED_BLOCK_PLACEHOLDER_RE = re.compile(
+    r"\x00PAIRO(\d+)\x00(.*?)\x00PAIRC\1\x00",
+    re.DOTALL,
+)
+_KEPT_EMO_RE = re.compile(r"\x00KEPTEMO(\d+)\x00")
+_FINAL_TOKEN_RE = re.compile(r"\x00(?:KEPTEMO(\d+)|KEPTPAIRO(\d+)|KEPTPAIRC(\d+))\x00")
+_ANY_INTERNAL_PLACEHOLDER_RE = re.compile(r"\x00(?:EMOTAG|PAIR[OC]|KEPTEMO|KEPTPAIR[OC])\d+\x00")
+
+_PURE_NUMERIC_TAG_RE = re.compile(r"^\d+(?:[\s,.-]+\d+)*$")
+_TAG_HAS_WORD_RE = re.compile(r"[\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+
+DEFAULT_MAX_EMOTION_TAGS: int | None = None
+DEFAULT_MAX_CONSECUTIVE_EMOTION_TAGS = 3
+MAX_EMOTION_TAG_CONTENT_LEN = 60
+
+PAIRED_PROSODY_TAGS: frozenset[str] = frozenset(
+    {"whisper", "soft", "emphasis", "stress", "forceful", "slow", "fast"}
+)
+
+ALLOWED_EMOTION_TAGS: frozenset[str] = frozenset(
+    {
+        # 基础情绪 (24)
+        "happy", "excited", "delighted", "satisfied", "proud", "grateful",
+        "moved", "relaxed", "calm", "confident", "sad", "depressed",
+        "upset", "frustrated", "angry", "scared", "worried", "nervous",
+        "embarrassed", "disgusted", "surprised", "curious", "empathetic", "sarcastic",
+        # 进阶细腻情绪 (25)
+        "uncertain", "doubtful", "confused", "indifferent", "bored", "disappointed",
+        "regretful", "guilty", "ashamed", "lonely", "nostalgic", "resigned",
+        "anxious", "hysterical", "unhappy", "disdainful", "contemptuous", "jealous",
+        "envious", "hopeful", "optimistic", "pessimistic", "sympathetic", "compassionate",
+        "determined",
+        # 声线与语调控制 (5)
+        "whispering", "soft tone", "in a hurry tone", "shouting", "screaming",
+        # 副语言音效与动作 (17 + 词形兼容)
+        "laughing", "laugh", "chuckling", "chuckle", "sobbing", "sob",
+        "crying loudly", "sighing", "sigh", "gasping", "gasp", "panting",
+        "groaning", "yawning", "yawn", "snoring", "clear throat",
+        # 常见补充高频词
+        "shy", "pause", "breath",
+    }
+)
 
 
 class AudioError(Exception):
@@ -65,9 +121,27 @@ class CleanTextResult:
     max_length: int
     exceeds_limit: bool
     is_empty: bool
+    spoken_text: str = ""
+    preserved_emotion_tags: list[str] = field(default_factory=list)
+    stripped_stage_directions: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def _normalize_open_emotion_tag(raw: str) -> str:
+    """Normalize Fish Audio S3-Pro open-domain ``[...]`` emotion/acting cue."""
+    cleaned = " ".join(str(raw or "").strip().split())
+    if not cleaned or len(cleaned) > MAX_EMOTION_TAG_CONTENT_LEN:
+        return ""
+    lowered = cleaned.lower()
+    if "http://" in lowered or "https://" in lowered or "www." in lowered:
+        return ""
+    if _PURE_NUMERIC_TAG_RE.match(cleaned):
+        return ""
+    if not _TAG_HAS_WORD_RE.search(cleaned):
+        return ""
+    return lowered if cleaned.isascii() else cleaned
 
 
 @dataclass
@@ -86,24 +160,83 @@ def clean_voice_text(
     clean_markdown: bool = True,
     strip_stage_directions: bool = True,
     max_text_length: int = 180,
+    allow_emotion_tags: bool = False,
+    max_emotion_tags: int | None = DEFAULT_MAX_EMOTION_TAGS,
+    max_consecutive_emotion_tags: int = DEFAULT_MAX_CONSECUTIVE_EMOTION_TAGS,
 ) -> CleanTextResult:
     """Clean spoken text before TTS synthesis without altering semantics.
 
-    Order matters: stage-direction removal runs before Markdown unwrapping so
-    single-asterisk actions such as ``*叹气*`` are stripped instead of kept.
+    Order matters:
+    1. Strip code blocks, images, and real URL Markdown links first so they are
+       never mistaken for emotion tags, while keeping ``[happy](轻笑)`` intact.
+    2. Protect Fish Audio S3-Pro paired scoped tags (``<whisper>...</whisper>``)
+       and open-domain ``[...]`` natural-language cues with placeholders.
+    3. Run remaining Markdown/URL removal and stage-direction stripping so
+       parenthesis/asterisk/unclosed-HTML cues are cleanly removed.
+    4. Compute character limit against ``spoken_text`` (excluding tags) and
+       restore kept tags enforcing per-spot consecutive caps (unlimited total
+       by default).
     """
     original = text if isinstance(text, str) else str(text or "")
     limit = max(1, int(max_text_length or 180))
+    tag_cap: int | None = (
+        None if max_emotion_tags is None else max(0, int(max_emotion_tags))
+    )
+    consecutive_cap = max(
+        0,
+        int(
+            max_consecutive_emotion_tags
+            if max_consecutive_emotion_tags is not None
+            else DEFAULT_MAX_CONSECUTIVE_EMOTION_TAGS
+        ),
+    )
 
     working = original.replace("\r\n", "\n").replace("\r", "\n")
 
     if clean_markdown:
         working = _FENCED_CODE_RE.sub(" ", working)
         working = _MD_IMAGE_RE.sub(" ", working)
+        working = _MD_LINK_URL_RE.sub(r"\1", working)
+
+    paired_tags: list[str] = []
+    tags_enabled = allow_emotion_tags and (tag_cap is None or tag_cap > 0)
+    if tags_enabled:
+        def _protect_paired_tag(match: re.Match[str]) -> str:
+            tag_name = match.group(1).strip().lower()
+            inner = match.group(2)
+            idx = len(paired_tags)
+            paired_tags.append(tag_name)
+            return f"\x00PAIRO{idx}\x00{inner}\x00PAIRC{idx}\x00"
+
+        working = _PAIRED_PROSODY_RE.sub(_protect_paired_tag, working)
+    else:
+        working = _PAIRED_PROSODY_RE.sub(r"\2", working)
+
+    bracket_tags: list[str] = []
+    if tags_enabled and consecutive_cap > 0:
+        def _protect_emotion_tag(match: re.Match[str]) -> str:
+            normalized = _normalize_open_emotion_tag(match.group(1))
+            if normalized:
+                idx = len(bracket_tags)
+                bracket_tags.append(normalized)
+                return f" \x00EMOTAG{idx}\x00 "
+            return match.group(0)
+
+        working = _EMOTION_TAG_CANDIDATE_RE.sub(_protect_emotion_tag, working)
+
+    if clean_markdown:
         working = _MD_LINK_RE.sub(r"\1", working)
         working = _URL_RE.sub(" ", working)
 
+    stripped_stage = False
     if strip_stage_directions:
+        if (
+            _STAGE_ASTERISK_RE.search(working)
+            or _STAGE_PAREN_CN_RE.search(working)
+            or _STAGE_PAREN_EN_RE.search(working)
+            or _STAGE_BRACKET_CN_RE.search(working)
+        ):
+            stripped_stage = True
         working = _STAGE_ASTERISK_RE.sub(" ", working)
         working = _STAGE_PAREN_CN_RE.sub(" ", working)
         working = _STAGE_PAREN_EN_RE.sub(" ", working)
@@ -126,15 +259,98 @@ def clean_voice_text(
     working = _MULTI_NEWLINE_RE.sub(" ", working)
     working = _MULTI_SPACE_RE.sub(" ", working).strip()
 
-    cleaned_length = len(working)
+    spoken_text = _PAIRED_OPEN_PLACEHOLDER_RE.sub("", working)
+    spoken_text = _PAIRED_CLOSE_PLACEHOLDER_RE.sub("", spoken_text)
+    spoken_text = _ANY_EMOTION_PLACEHOLDER_RE.sub(" ", spoken_text)
+    spoken_text = _MULTI_SPACE_RE.sub(" ", spoken_text).strip()
+    cleaned_length = len(spoken_text)
+    is_empty = cleaned_length == 0
+
+    kept_tags: list[str] = []
+    if is_empty:
+        restored = ""
+    elif bracket_tags or paired_tags:
+        kept_total = 0
+
+        if bracket_tags:
+            last_placeholder_end = -1
+            consecutive_count = 0
+
+            def _filter_bracket_tag(match: re.Match[str]) -> str:
+                nonlocal last_placeholder_end, consecutive_count, kept_total
+                idx = int(match.group(1))
+                gap = working[last_placeholder_end:match.start()] if last_placeholder_end >= 0 else ""
+                gap = _PAIRED_OPEN_PLACEHOLDER_RE.sub("", gap)
+                gap = _PAIRED_CLOSE_PLACEHOLDER_RE.sub("", gap)
+                if last_placeholder_end >= 0 and not gap.strip():
+                    consecutive_count += 1
+                else:
+                    consecutive_count = 1
+                last_placeholder_end = match.end()
+
+                if (
+                    0 <= idx < len(bracket_tags)
+                    and consecutive_count <= consecutive_cap
+                    and (tag_cap is None or kept_total < tag_cap)
+                ):
+                    kept_total += 1
+                    return f" \x00KEPTEMO{idx}\x00 "
+                return " "
+
+            step_a = _EMOTION_PLACEHOLDER_RE.sub(_filter_bracket_tag, working)
+        else:
+            step_a = working
+
+        if paired_tags:
+            def _filter_paired_block(match: re.Match[str]) -> str:
+                nonlocal kept_total
+                idx = int(match.group(1))
+                inner = _MULTI_SPACE_RE.sub(" ", match.group(2)).strip()
+                inner_spoken = _KEPT_EMO_RE.sub(" ", inner)
+                inner_spoken = _MULTI_SPACE_RE.sub(" ", inner_spoken).strip()
+                if not inner_spoken:
+                    return inner if inner else " "
+                if 0 <= idx < len(paired_tags) and (tag_cap is None or kept_total < tag_cap):
+                    kept_total += 1
+                    return f"\x00KEPTPAIRO{idx}\x00{inner}\x00KEPTPAIRC{idx}\x00"
+                return inner
+
+            step_b = _PAIRED_BLOCK_PLACEHOLDER_RE.sub(_filter_paired_block, step_a)
+            step_b = _PAIRED_OPEN_PLACEHOLDER_RE.sub("", step_b)
+            step_b = _PAIRED_CLOSE_PLACEHOLDER_RE.sub("", step_b)
+        else:
+            step_b = step_a
+
+        def _render_final_token(match: re.Match[str]) -> str:
+            emo_idx, pair_o_idx, pair_c_idx = match.groups()
+            if emo_idx is not None:
+                tag = bracket_tags[int(emo_idx)]
+                kept_tags.append(tag)
+                return f" [{tag}] "
+            if pair_o_idx is not None:
+                tag = paired_tags[int(pair_o_idx)]
+                kept_tags.append(f"<{tag}>")
+                return f"<{tag}>"
+            tag = paired_tags[int(pair_c_idx)]
+            return f"</{tag}>"
+
+        restored = _FINAL_TOKEN_RE.sub(_render_final_token, step_b)
+        restored = _ANY_INTERNAL_PLACEHOLDER_RE.sub("", restored)
+        restored = _MULTI_SPACE_RE.sub(" ", restored).strip()
+    else:
+        restored = spoken_text
+
     return CleanTextResult(
         original_text=original,
-        cleaned_text=working,
+        cleaned_text=restored,
         original_length=len(original),
         cleaned_length=cleaned_length,
         max_length=limit,
         exceeds_limit=cleaned_length > limit,
-        is_empty=cleaned_length == 0,
+        is_empty=is_empty,
+        spoken_text=spoken_text,
+        preserved_emotion_tags=kept_tags,
+        stripped_stage_directions=stripped_stage,
     )
 
 

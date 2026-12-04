@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
@@ -378,15 +379,52 @@ class ActiveVoiceTests(unittest.TestCase):
         match = re.search(r"^version:\s*(\S+)", metadata_text, re.MULTILINE)
         self.assertIsNotNone(match)
         self.assertEqual(match.group(1), plugin_main.PLUGIN_VERSION)
-        self.assertEqual(plugin_main.PLUGIN_VERSION, "1.0.3")
+        self.assertEqual(plugin_main.PLUGIN_VERSION, "1.0.9")
         self.assertIn("https://github.com/731342224/astrbot_plugin_active_voice", metadata_text)
         self.assertIn("support_platforms:\n  - telegram", metadata_text)
 
         pkg = (PLUGIN_DIR / "frontend" / "package.json").read_text(encoding="utf-8")
-        self.assertIn('"version": "1.0.3"', pkg)
+        self.assertIn('"version": "1.0.9"', pkg)
+
+        logo_path = PLUGIN_DIR / "logo.png"
+        self.assertTrue(logo_path.exists())
+        self.assertTrue(logo_path.read_bytes().startswith(b"\x89PNG"))
 
         app_tsx = (PLUGIN_DIR / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
         self.assertNotIn("history?status=", app_tsx)
+        self.assertNotIn("history/audio?id=", app_tsx)
+
+    def test_conf_schema_integrity(self):
+        schema_path = PLUGIN_DIR / "_conf_schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(schema, dict)
+        valid_types = {"bool", "int", "float", "string", "text", "list", "object"}
+
+        def _validate_node(node: dict, path: str) -> None:
+            self.assertIsInstance(node, dict, f"{path} must be object")
+            self.assertIn("type", node, f"{path} missing 'type'")
+            ftype = node["type"]
+            self.assertIn(ftype, valid_types, f"{path} invalid type {ftype}")
+            self.assertTrue(
+                isinstance(node.get("description"), str) and node["description"].strip(),
+                f"{path} missing non-empty description",
+            )
+            if ftype == "object":
+                items = node.get("items")
+                self.assertIsInstance(items, dict, f"{path}.items must be dict")
+                self.assertGreater(len(items), 0, f"{path}.items must be non-empty")
+                for child_key, child_val in items.items():
+                    _validate_node(child_val, f"{path}.{child_key}")
+            else:
+                self.assertIn("default", node, f"{path} missing default")
+                if ftype == "list":
+                    self.assertIsInstance(node["default"], list, f"{path} list default must be list")
+                    if "items" in node:
+                        self.assertIsInstance(node["items"], dict, f"{path}.items must be dict")
+                        self.assertIn("type", node["items"], f"{path}.items missing type")
+
+        for key, val in schema.items():
+            _validate_node(val, key)
 
     def test_probe_ogg_opus_duration_sec(self):
         import struct
@@ -564,7 +602,7 @@ class ActiveVoiceTests(unittest.TestCase):
         self.assertEqual(len(sessions), 2)
         self.assertEqual(sessions[0]["label"], "Alice Updated")
 
-        self.assertEqual(reloaded.clear(), 30)
+        self.assertEqual(reloaded.clear()["cleared"], 30)
         self.assertEqual(reloaded.list_records("all"), [])
 
     def test_plugin_lifecycle_tts_lookup_pipeline_and_web_apis(self):
@@ -606,6 +644,9 @@ class ActiveVoiceTests(unittest.TestCase):
             f"/{plugin_main.PLUGIN_NAME}/test-synthesize",
             f"/{plugin_main.PLUGIN_NAME}/test-send",
             f"/{plugin_main.PLUGIN_NAME}/history",
+            f"/{plugin_main.PLUGIN_NAME}/history/audio",
+            f"/{plugin_main.PLUGIN_NAME}/history/star",
+            f"/{plugin_main.PLUGIN_NAME}/history/delete",
             f"/{plugin_main.PLUGIN_NAME}/history/clear",
         }
         self.assertEqual(set(ctx.web_apis.keys()), expected_routes)
@@ -815,6 +856,437 @@ class ActiveVoiceTests(unittest.TestCase):
                 drive_coro(plugin.terminate())
         finally:
             asyncio.wait_for = orig_wait_for
+
+    def test_history_audio_archive_eviction_and_api(self):
+        import struct
+
+        granule = 48000 * 2
+        ogg_bytes = (
+            b"OggS\x00\x02"
+            + struct.pack("<q", granule)
+            + b"\x00" * 14
+            + b"OpusHead\x01"
+        )
+        fish = FakeTTSProvider(
+            "fish_s1",
+            audio_bytes=ogg_bytes,
+            suffix=".ogg",
+            temp_dir=self.temp_dir,
+        )
+        ctx = STUBS["Context"](providers=[fish], default_provider=fish)
+        cfg = STUBS["AstrBotConfig"]({"enabled": True, "tts_provider_id": "fish_s1"})
+        plugin = plugin_main.ActiveVoicePlugin(ctx, cfg)
+        plugin.audio_manager = audio_utils.AudioManager(temp_dir=self.temp_dir)
+
+        orig_wait_for = asyncio.wait_for
+
+        async def sync_wait_for(awaitable, timeout=None):
+            return await awaitable
+
+        asyncio.wait_for = sync_wait_for
+        try:
+            req = STUBS["request"]
+            event = STUBS["AstrMessageEvent"](umo="telegram:FriendMessage:555", sender_name="Alice")
+            wrapper = STUBS["ContextWrapper"](STUBS["AstrAgentContext"](event=event))
+            long_text = "这是一段用于测试账本存档和展开全文的长台词内容，" * 4
+            receipt = drive_coro(ctx.llm_tools[0].call(wrapper, text=long_text))
+            self.assertIn("语音气泡已发送成功", receipt)
+
+            # Temp dir cleaned, while archived audio persists in data_dir/history_audio
+            self.assertEqual([f for f in self.temp_dir.iterdir() if f.is_file()], [])
+            records = plugin.history_store.list_records("all")
+            self.assertEqual(len(records), 1)
+            rec = records[0]
+            self.assertTrue(rec["has_audio"])
+            self.assertEqual(rec["audio_duration_sec"], 2)
+            self.assertEqual(rec["full_text"], long_text)
+            self.assertNotIn("audio_filename", rec)
+
+            # api_history includes archive_stats
+            req.set_query({"status": "all"})
+            hist_resp = drive_coro(plugin.api_history())
+            self.assertEqual(hist_resp["body"]["archive_stats"]["file_count"], 1)
+
+            # api_history_audio returns base64 audio for valid id
+            req.set_query({"id": rec["id"]})
+            audio_resp = drive_coro(plugin.api_history_audio())
+            self.assertEqual(audio_resp["status"], 200)
+            self.assertTrue(audio_resp["body"]["ok"])
+            self.assertEqual(base64.b64decode(audio_resp["body"]["audio_base64"]), ogg_bytes)
+
+            # Path traversal / invalid id is rejected with 404
+            req.set_query({"id": "../voice_history.json"})
+            bad_resp = drive_coro(plugin.api_history_audio())
+            self.assertEqual(bad_resp["status"], 404)
+
+            # Saving 35 more records evicts oldest audio files so <= 30 remain on disk
+            sample_src = self.temp_dir / "sample.ogg"
+            sample_src.write_bytes(ogg_bytes)
+            for idx in range(35):
+                plugin.history_store.add_record(
+                    source="llm_tool",
+                    umo="telegram:FriendMessage:555",
+                    text=f"滚动淘汰 {idx}",
+                    provider_id="fish_s1",
+                    status="success",
+                    audio_format="ogg",
+                    audio_source_path=sample_src,
+                    audio_mime_type="audio/ogg",
+                    audio_duration_sec=2,
+                )
+            archived_files = list((self.data_dir / "history_audio").iterdir())
+            self.assertEqual(len(archived_files), 30)
+
+            # Turning off save_history_audio skips saving audio files
+            plugin.update_config({"save_history_audio": False})
+            drive_coro(ctx.llm_tools[0].call(wrapper, text="不存音频"))
+            latest = plugin.history_store.list_records("all")[0]
+            self.assertFalse(latest["has_audio"])
+
+            # Clear removes all archived audio files
+            drive_coro(plugin.api_history_clear())
+            self.assertEqual(list((self.data_dir / "history_audio").iterdir()), [])
+        finally:
+            asyncio.wait_for = orig_wait_for
+            drive_coro(plugin.terminate())
+
+    def test_emotion_tags_whitelist_protection_and_fish_only(self):
+        # 1. Open-domain Chinese & English [...] protection, URL links & numeric footnotes exclusion,
+        #    and paired <tag>...</tag> protection without inflating spoken_text character count
+        raw = (
+            "[Happy](轻笑) [轻柔安抚] [Soft  Tone] [voice breaking] 今天辛苦了，"
+            "<whisper>早点休息</whisper> <slow>慢慢睡</slow>，[1] 看看 [文档](https://example.com) *叹气* 【害羞】。"
+        )
+        res = audio_utils.clean_voice_text(
+            raw,
+            clean_markdown=True,
+            strip_stage_directions=True,
+            max_text_length=30,
+            allow_emotion_tags=True,
+        )
+        self.assertEqual(
+            res.cleaned_text,
+            "[happy] [轻柔安抚] [soft tone] 今天辛苦了，<whisper>早点休息</whisper> <slow>慢慢睡</slow>， 看看 文档 。",
+        )
+        # Note: verify voice breaking dropped as 4th consecutive bracket tag at same spot
+        self.assertNotIn("[voice breaking]", res.cleaned_text)
+        self.assertEqual(
+            res.spoken_text,
+            "今天辛苦了，早点休息 慢慢睡， 看看 文档 。",
+        )
+        self.assertEqual(
+            res.preserved_emotion_tags,
+            ["happy", "轻柔安抚", "soft tone", "<whisper>", "<slow>"],
+        )
+        self.assertTrue(res.stripped_stage_directions)
+        self.assertFalse(res.exceeds_limit)
+        self.assertFalse(res.is_empty)
+
+        # All 7 paired tags preserved, while unclosed <whisper>, stray HTML, and empty paired tags are stripped
+        paired_raw = (
+            "<whisper>耳</whisper> <soft>柔</soft> <emphasis>重</emphasis> "
+            "<stress>强</stress> <forceful>力</forceful> <slow>慢</slow> <fast>快</fast> "
+            "<b>HTML</b> <whisper>未闭合 <whisper>(轻笑)</whisper>"
+        )
+        paired_res = audio_utils.clean_voice_text(paired_raw, allow_emotion_tags=True)
+        for tag in ("whisper", "soft", "emphasis", "stress", "forceful", "slow", "fast"):
+            self.assertIn(f"<{tag}>", paired_res.cleaned_text)
+            self.assertIn(f"</{tag}>", paired_res.cleaned_text)
+        self.assertNotIn("<b>", paired_res.cleaned_text)
+        self.assertNotIn("<whisper>未闭合", paired_res.cleaned_text)
+        self.assertEqual(paired_res.cleaned_text.count("<whisper>"), 1)
+        self.assertEqual(paired_res.spoken_text, "耳 柔 重 强 力 慢 快 HTML 未闭合")
+
+        # allow_emotion_tags=False strips [...] and unwraps paired <tag>...</tag> keeping inner spoken words
+        disabled_res = audio_utils.clean_voice_text(
+            "[轻柔安抚] <whisper>乖，早点睡</whisper>（轻笑）",
+            allow_emotion_tags=False,
+        )
+        self.assertEqual(disabled_res.cleaned_text, "乖，早点睡")
+
+        # Tag-only input is treated as empty
+        tag_only = audio_utils.clean_voice_text(
+            "[whispering] [sighing]",
+            allow_emotion_tags=True,
+        )
+        self.assertTrue(tag_only.is_empty)
+        self.assertEqual(tag_only.cleaned_text, "")
+
+        # Per-position consecutive cap of 3 (even across stripped stage directions)
+        many_tags = "[happy] [sad] [shy] [pause] [breath] [calm] 说话内容"
+        capped = audio_utils.clean_voice_text(many_tags, allow_emotion_tags=True)
+        self.assertEqual(capped.preserved_emotion_tags, ["happy", "sad", "shy"])
+        self.assertEqual(capped.cleaned_text, "[happy] [sad] [shy] 说话内容")
+
+        with_stage_gap = "[happy] [sad] [shy] (轻笑) [pause] 说话"
+        capped_gap = audio_utils.clean_voice_text(with_stage_gap, allow_emotion_tags=True)
+        self.assertEqual(capped_gap.preserved_emotion_tags, ["happy", "sad", "shy"])
+        self.assertEqual(capped_gap.cleaned_text, "[happy] [sad] [shy] 说话")
+
+        # Whole-message count is UNLIMITED by default (15 distributed tags all kept)
+        distributed_15 = " ".join(f"[happy] 句{idx}。" for idx in range(1, 16))
+        dist_15_res = audio_utils.clean_voice_text(distributed_15, allow_emotion_tags=True)
+        self.assertEqual(len(dist_15_res.preserved_emotion_tags), 15)
+        self.assertIn("[happy] 句15。", dist_15_res.cleaned_text)
+
+        # Explicit max_emotion_tags=5 override still limits total count
+        dist_explicit_cap = audio_utils.clean_voice_text(
+            distributed_15, allow_emotion_tags=True, max_emotion_tags=5
+        )
+        self.assertEqual(len(dist_explicit_cap.preserved_emotion_tags), 5)
+        self.assertNotIn("[happy] 句6。", dist_explicit_cap.cleaned_text)
+        self.assertIn("句6。", dist_explicit_cap.cleaned_text)
+
+        # 2. Fish-only protection in plugin pipeline, preview, & zero-cost LLM guidance
+        fish = FakeTTSProvider(
+            "my_fish_tts",
+            model="s3-pro",
+            ptype="fishaudio_tts_api",
+            audio_bytes=b"OggS\x00\x02" + b"\x00" * 22 + b"OpusHead",
+            suffix=".ogg",
+            temp_dir=self.temp_dir,
+        )
+        edge = FakeTTSProvider(
+            "edge_tts_1",
+            model="zh-CN-XiaoxiaoNeural",
+            ptype="edge_tts",
+            audio_bytes=b"OggS\x00\x02" + b"\x00" * 22 + b"OpusHead",
+            suffix=".ogg",
+            temp_dir=self.temp_dir,
+        )
+        ctx = STUBS["Context"](providers=[fish, edge], default_provider=fish)
+        cfg = STUBS["AstrBotConfig"](
+            {
+                "enabled": True,
+                "tts_provider_id": "my_fish_tts",
+                "allow_emotion_tags": True,
+                "emotion_tags_fish_only": True,
+            }
+        )
+        plugin = plugin_main.ActiveVoicePlugin(ctx, cfg)
+        plugin.audio_manager = audio_utils.AudioManager(temp_dir=self.temp_dir)
+        self.assertIn("<whisper>", plugin._voice_tool.description)
+        self.assertIn("[轻柔安抚]", plugin._voice_tool.description)
+
+        orig_wait_for = asyncio.wait_for
+
+        async def sync_wait_for(awaitable, timeout=None):
+            return await awaitable
+
+        asyncio.wait_for = sync_wait_for
+        try:
+            event = STUBS["AstrMessageEvent"](umo="telegram:FriendMessage:321")
+            wrapper = STUBS["ContextWrapper"](STUBS["AstrAgentContext"](event=event))
+            req = STUBS["request"]
+
+            # Fish provider keeps open-domain + paired tags, while ledger stores spoken text + tag list
+            res_ok = drive_coro(
+                ctx.llm_tools[0].call(wrapper, text="[轻柔安抚] <whisper>晚安</whisper>（轻笑）")
+            )
+            self.assertEqual(fish.calls[-1], "[轻柔安抚] <whisper>晚安</whisper>")
+            self.assertNotIn("动作旁白已被自动过滤", res_ok)
+            rec_fish = plugin.history_store.list_records("all")[0]
+            self.assertEqual(rec_fish["text_preview"], "晚安")
+            self.assertEqual(rec_fish["emotion_tags"], ["轻柔安抚", "<whisper>"])
+
+            # LLM sends stripped Chinese stage direction without any valid tag -> receipt appends reminder
+            res_remind = drive_coro(ctx.llm_tools[0].call(wrapper, text="（轻声）早点睡"))
+            self.assertEqual(fish.calls[-1], "早点睡")
+            self.assertIn("动作旁白已被自动过滤", res_remind)
+
+            # Switch to non-Fish provider with Fish-only guard ON -> strips [...] and unwraps <tag>...</tag>
+            plugin.update_config({"tts_provider_id": "edge_tts_1"})
+            self.assertNotIn("<whisper>", plugin._voice_tool.description)
+            req.set_json(
+                {
+                    "text": "[whispering] <slow>测试其他音色</slow>",
+                    "tts_provider_id": "edge_tts_1",
+                }
+            )
+            prev_resp = drive_coro(plugin.api_preview_clean())
+            self.assertEqual(prev_resp["body"]["cleaned_text"], "测试其他音色")
+            self.assertTrue(prev_resp["body"]["emotion_tags_blocked_reason"])
+
+            drive_coro(
+                ctx.llm_tools[0].call(wrapper, text="[whispering] <slow>测试其他音色</slow>")
+            )
+            self.assertEqual(edge.calls[-1], "测试其他音色")
+
+            # Disable Fish-only guard -> keeps tags for any provider
+            plugin.update_config({"emotion_tags_fish_only": False})
+            self.assertIn("<whisper>", plugin._voice_tool.description)
+            self.assertIn("[轻柔安抚]", plugin._voice_tool.description)
+            drive_coro(ctx.llm_tools[0].call(wrapper, text="[whispering] <whisper>放行标签</whisper>"))
+            self.assertEqual(edge.calls[-1], "[whispering] <whisper>放行标签</whisper>")
+        finally:
+            asyncio.wait_for = orig_wait_for
+            drive_coro(plugin.terminate())
+
+    def test_v106_heartbeat_scope_cooldown_quota_and_starred(self):
+        import struct
+
+        granule = 48000 * 2
+        ogg_bytes = (
+            b"OggS\x00\x02"
+            + struct.pack("<q", granule)
+            + b"\x00" * 14
+            + b"OpusHead\x01"
+        )
+        fish = FakeTTSProvider(
+            "fish_s1",
+            model="s3-pro",
+            ptype="fishaudio_tts_api",
+            audio_bytes=ogg_bytes,
+            suffix=".ogg",
+            temp_dir=self.temp_dir,
+        )
+
+        class FakeTGClient:
+            def __init__(self):
+                self.actions = []
+                self.voice_calls = []
+
+            async def send_chat_action(self, **kwargs):
+                self.actions.append(kwargs)
+
+            async def send_voice(self, **kwargs):
+                kwargs["voice"].read()
+                self.voice_calls.append(kwargs)
+
+        tg_client = FakeTGClient()
+
+        class FakeTGPlatform:
+            def __init__(self):
+                self.client = tg_client
+
+            def meta(self):
+                return types.SimpleNamespace(id="telegram", name="telegram")
+
+        ctx = STUBS["Context"](providers=[fish], default_provider=fish)
+        ctx.platform_manager = types.SimpleNamespace(get_insts=lambda: [FakeTGPlatform()])
+        cfg = STUBS["AstrBotConfig"](
+            {
+                "enabled": True,
+                "tts_provider_id": "fish_s1",
+                "scope_mode": "all",
+                "session_cooldown_sec": 0,
+                "daily_max_count": 0,
+                "daily_max_chars": 0,
+            }
+        )
+        plugin = plugin_main.ActiveVoicePlugin(ctx, cfg)
+        plugin.audio_manager = audio_utils.AudioManager(temp_dir=self.temp_dir)
+
+        orig_wait_for = asyncio.wait_for
+
+        async def sync_wait_for(awaitable, timeout=None):
+            return await awaitable
+
+        asyncio.wait_for = sync_wait_for
+        try:
+            dm_event = STUBS["AstrMessageEvent"](
+                umo="telegram:FriendMessage:101", sender_id="101", group_id=""
+            )
+            group_event = STUBS["AstrMessageEvent"](
+                umo="telegram:GroupMessage:-100202", sender_id="101", group_id="-100202"
+            )
+            group_event.message_obj = types.SimpleNamespace(message_id=9876)
+
+            dm_wrapper = STUBS["ContextWrapper"](STUBS["AstrAgentContext"](event=dm_event))
+            group_wrapper = STUBS["ContextWrapper"](STUBS["AstrAgentContext"](event=group_event))
+            req = STUBS["request"]
+
+            # 1. Recording heartbeat + group reply_to_message_id
+            receipt_grp = drive_coro(ctx.llm_tools[0].call(group_wrapper, text="群里打招呼"))
+            self.assertIn("语音气泡已发送成功", receipt_grp)
+            self.assertEqual(tg_client.actions[-1]["action"], "record_voice")
+            self.assertEqual(tg_client.actions[-1]["chat_id"], -100202)
+            self.assertEqual(tg_client.voice_calls[-1].get("reply_to_message_id"), 9876)
+
+            # 2. Scope control: private_only blocks group, allows DM
+            plugin.update_config({"scope_mode": "private_only"})
+            blocked_grp = drive_coro(ctx.llm_tools[0].call(group_wrapper, text="群里再试"))
+            self.assertIn("仅私聊", blocked_grp)
+            self.assertEqual(plugin.history_store.list_records("all")[0]["error_code"], "scope_private_only")
+
+            ok_dm = drive_coro(ctx.llm_tools[0].call(dm_wrapper, text="私聊可发"))
+            self.assertIn("语音气泡已发送成功", ok_dm)
+
+            # 3. Whitelist control
+            plugin.update_config({"scope_mode": "whitelist", "allowed_umos": ["telegram:GroupMessage:-100202"]})
+            blocked_dm = drive_coro(ctx.llm_tools[0].call(dm_wrapper, text="不在白名单"))
+            self.assertIn("白名单", blocked_dm)
+            self.assertEqual(plugin.history_store.list_records("all")[0]["error_code"], "scope_not_whitelisted")
+
+            # 4. Cooldown guard (blocks immediate 2nd LLM call, does not block panel_test_send)
+            plugin.update_config({"scope_mode": "all", "session_cooldown_sec": 60})
+            plugin._last_voice_ts.clear()
+            ok_cool = drive_coro(ctx.llm_tools[0].call(dm_wrapper, text="冷却前第一条"))
+            self.assertIn("语音气泡已发送成功", ok_cool)
+            blocked_cool = drive_coro(ctx.llm_tools[0].call(dm_wrapper, text="冷却中第二条"))
+            self.assertIn("冷却中", blocked_cool)
+            self.assertEqual(plugin.history_store.list_records("all")[0]["error_code"], "cooldown_active")
+
+            req.set_json({"text": "面板测发无视冷却", "umo": "telegram:FriendMessage:101"})
+            panel_resp = drive_coro(plugin.api_test_send())
+            self.assertTrue(panel_resp["body"]["ok"])
+
+            # 5. Daily quota guards
+            usage_now = plugin.history_store.get_today_usage()
+            self.assertGreaterEqual(usage_now["count"], 4)
+            plugin.update_config({"session_cooldown_sec": 0, "daily_max_count": usage_now["count"]})
+            blocked_cnt = drive_coro(ctx.llm_tools[0].call(dm_wrapper, text="超次数"))
+            self.assertIn("次数已达上限", blocked_cnt)
+            self.assertEqual(plugin.history_store.list_records("all")[0]["error_code"], "daily_count_limit")
+
+            plugin.update_config({"daily_max_count": 0, "daily_max_chars": usage_now["chars"] + 2})
+            blocked_chr = drive_coro(ctx.llm_tools[0].call(dm_wrapper, text="超过两字就拦截"))
+            self.assertIn("字符额度不足", blocked_chr)
+            self.assertEqual(plugin.history_store.list_records("all")[0]["error_code"], "daily_chars_limit")
+
+            # 6. Starred preservation across eviction & clear + single delete
+            plugin.update_config({"daily_max_chars": 0})
+            first_success = next(
+                r for r in plugin.history_store.list_records("all") if r["status"] == "success" and r["has_audio"]
+            )
+            req.set_json({"id": first_success["id"]})
+            star_resp = drive_coro(plugin.api_history_star())
+            self.assertTrue(star_resp["body"]["record"]["starred"])
+
+            # Push 35 unstarred records -> starred record still survives
+            sample_src = self.temp_dir / "keep.ogg"
+            sample_src.write_bytes(ogg_bytes)
+            for idx in range(35):
+                plugin.history_store.add_record(
+                    source="llm_tool",
+                    umo="telegram:FriendMessage:101",
+                    text=f"普通记录 {idx}",
+                    provider_id="fish_s1",
+                    status="success",
+                    audio_format="ogg",
+                    audio_source_path=sample_src,
+                )
+
+            starred_list = plugin.history_store.list_records("starred")
+            self.assertEqual(len(starred_list), 1)
+            self.assertEqual(starred_list[0]["id"], first_success["id"])
+            self.assertTrue(starred_list[0]["has_audio"])
+
+            # Clear keeping starred -> 30 unstarred removed, 1 starred kept with its audio file
+            req.set_json({"keep_starred": True})
+            clr_resp = drive_coro(plugin.api_history_clear())
+            self.assertEqual(clr_resp["body"]["kept_starred"], 1)
+            self.assertEqual(len(list((self.data_dir / "history_audio").iterdir())), 1)
+
+            # Single delete removes starred record & its audio file
+            req.set_json({"id": first_success["id"]})
+            del_resp = drive_coro(plugin.api_history_delete())
+            self.assertTrue(del_resp["body"]["deleted"])
+            self.assertEqual(plugin.history_store.list_records("all"), [])
+            self.assertEqual(list((self.data_dir / "history_audio").iterdir()), [])
+        finally:
+            asyncio.wait_for = orig_wait_for
+            drive_coro(plugin.terminate())
 
 
 async def _async_val(val):
