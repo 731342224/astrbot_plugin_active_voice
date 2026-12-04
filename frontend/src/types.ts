@@ -16,6 +16,7 @@ export interface PluginConfig {
   allow_emotion_tags: boolean;
   emotion_tags_fish_only: boolean;
   enable_transcode_ogg: boolean;
+  leading_silence_ms: number;
   ffmpeg_path: string;
   tts_timeout_sec: number;
   ffmpeg_timeout_sec: number;

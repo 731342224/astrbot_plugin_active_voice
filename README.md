@@ -16,7 +16,7 @@ AstrBot `v4.30.2+` **仅支持 Telegram** 的主动语音气泡插件，内置�
 ## 安装与部署（AstrBot v4.30.2+）
 
 ### 方式一：上传 ZIP 压缩包安装（推荐）
-1. 在 AstrBot WebUI「插件管理 → 安装插件 → 上传插件压缩包」中直接上传 `astrbot_plugin_active_voice-v1.0.9.zip`。
+1. 在 AstrBot WebUI「插件管理 → 安装插件 → 上传插件压缩包」中直接上传 `astrbot_plugin_active_voice-v1.0.11.zip`。
 2. 压缩包已内置预构建好的 `views/console/` 静态产物，Linux 服务器无需安装 Node.js。
 
 ### 方式二：通过 Git 仓库安装

@@ -379,12 +379,12 @@ class ActiveVoiceTests(unittest.TestCase):
         match = re.search(r"^version:\s*(\S+)", metadata_text, re.MULTILINE)
         self.assertIsNotNone(match)
         self.assertEqual(match.group(1), plugin_main.PLUGIN_VERSION)
-        self.assertEqual(plugin_main.PLUGIN_VERSION, "1.0.9")
+        self.assertEqual(plugin_main.PLUGIN_VERSION, "1.0.11")
         self.assertIn("https://github.com/731342224/astrbot_plugin_active_voice", metadata_text)
         self.assertIn("support_platforms:\n  - telegram", metadata_text)
 
         pkg = (PLUGIN_DIR / "frontend" / "package.json").read_text(encoding="utf-8")
-        self.assertIn('"version": "1.0.9"', pkg)
+        self.assertIn('"version": "1.0.11"', pkg)
 
         logo_path = PLUGIN_DIR / "logo.png"
         self.assertTrue(logo_path.exists())
@@ -557,8 +557,10 @@ class ActiveVoiceTests(unittest.TestCase):
             self.assertTrue(fake_proc_timeout.waited)
 
             fake_proc_ok = FakeProc(rc=0)
+            captured_cmds = []
 
             async def fake_sub_ok(*args, **kwargs):
+                captured_cmds.append(list(args))
                 out_arg = Path(args[-1])
                 out_arg.write_bytes(b"OggS\x00\x02" + b"\x00" * 22 + b"OpusHead")
                 return fake_proc_ok
@@ -571,8 +573,25 @@ class ActiveVoiceTests(unittest.TestCase):
             out_path = drive_coro(mgr.transcode_to_ogg_opus(src_wav, timeout_sec=5))
             self.assertTrue(out_path.exists())
             self.assertTrue(audio_utils.detect_audio_format(out_path).is_ogg_opus)
+            self.assertNotIn("-af", captured_cmds[-1])
+
+            out_padded = drive_coro(
+                mgr.transcode_to_ogg_opus(src_wav, timeout_sec=5, leading_silence_ms=300)
+            )
+            self.assertTrue(out_padded.exists())
+            self.assertIn("-af", captured_cmds[-1])
+            af_idx = captured_cmds[-1].index("-af")
+            self.assertEqual(
+                captured_cmds[-1][af_idx + 1],
+                "aformat=sample_rates=48000:channel_layouts=mono,"
+                "afade=t=in:st=0:d=0.015,adelay=300,apad=pad_len=5760",
+            )
+            ba_idx = captured_cmds[-1].index("-b:a")
+            self.assertEqual(captured_cmds[-1][ba_idx + 1], "64k")
+            app_idx = captured_cmds[-1].index("-application")
+            self.assertEqual(captured_cmds[-1][app_idx + 1], "audio")
         finally:
-            audio_utils.AudioManager.resolve_ffmpeg = orig_resolve
+            audio_utils.AudioManager.resolve_ffmpeg = staticmethod(orig_resolve)
             asyncio.create_subprocess_exec = orig_create_sub
             asyncio.wait_for = orig_wait_for
 
@@ -627,6 +646,7 @@ class ActiveVoiceTests(unittest.TestCase):
                 "max_text_length": 180,
                 "clean_markdown": True,
                 "strip_stage_directions": True,
+                "leading_silence_ms": 0,
             }
         )
 
@@ -725,10 +745,20 @@ class ActiveVoiceTests(unittest.TestCase):
             preview_resp = drive_coro(plugin.api_preview_clean())
             self.assertEqual(preview_resp["body"]["cleaned_text"], "你好")
 
-            req.set_json({"tts_provider_id": "fish_s1", "trigger_mode": "ai_autonomous"})
+            self.assertEqual(plugin_main.DEFAULT_CONFIG["leading_silence_ms"], 300)
+            self.assertEqual(plugin.get_effective_config()["leading_silence_ms"], 0)
+            req.set_json(
+                {
+                    "tts_provider_id": "fish_s1",
+                    "trigger_mode": "ai_autonomous",
+                    "leading_silence_ms": 450,
+                }
+            )
             cfg_resp = drive_coro(plugin.api_config())
             self.assertTrue(cfg_resp["body"]["ok"])
             self.assertEqual(cfg_resp["body"]["config"]["tts_provider_id"], "fish_s1")
+            self.assertEqual(cfg_resp["body"]["config"]["leading_silence_ms"], 450)
+            plugin.update_config({"leading_silence_ms": 0})
 
             req.set_json({"text": "试听一下"})
             synth_resp = drive_coro(plugin.api_test_synthesize())
@@ -803,7 +833,9 @@ class ActiveVoiceTests(unittest.TestCase):
 
         ctx = STUBS["Context"](providers=[fish], default_provider=fish)
         ctx.platform_manager = types.SimpleNamespace(get_insts=lambda: [FakeTGPlatform()])
-        cfg = STUBS["AstrBotConfig"]({"enabled": True, "tts_provider_id": "fish_s1"})
+        cfg = STUBS["AstrBotConfig"](
+            {"enabled": True, "tts_provider_id": "fish_s1", "leading_silence_ms": 0}
+        )
         plugin = plugin_main.ActiveVoicePlugin(ctx, cfg)
         plugin.audio_manager = audio_utils.AudioManager(temp_dir=self.temp_dir)
 
@@ -826,6 +858,50 @@ class ActiveVoiceTests(unittest.TestCase):
             self.assertTrue(tg_client.voice_calls[0]["voice_name"].endswith(".ogg"))
             self.assertEqual(tg_client.voice_calls[0]["duration"], 2)
             self.assertEqual(ctx.sent_messages, [])
+
+            # Leading silence re-encoding triggers on OGG input when leading_silence_ms > 0
+            # and falls back seamlessly to raw OGG (degraded=False) if ffmpeg/PyAV is unavailable.
+            recorded_silence_ms = []
+            orig_tc = plugin.audio_manager.transcode_to_ogg_opus
+
+            async def fake_tc_pad(input_path, ffmpeg_path="ffmpeg", timeout_sec=20, leading_silence_ms=0):
+                recorded_silence_ms.append(leading_silence_ms)
+                out_ogg = self.temp_dir / f"padded_{uuid.uuid4().hex}.ogg"
+                out_ogg.write_bytes(ogg_bytes)
+                return out_ogg
+
+            plugin.update_config({"leading_silence_ms": 300})
+            plugin.audio_manager.transcode_to_ogg_opus = fake_tc_pad
+            try:
+                req.set_json({"text": "片头留白重编码", "umo": "telegram:FriendMessage:888"})
+                resp_pad = drive_coro(plugin.api_test_send())
+                self.assertEqual(resp_pad["status"], 200)
+                self.assertFalse(resp_pad["body"]["degraded"])
+                self.assertEqual(recorded_silence_ms, [300])
+
+                req.set_json({"text": "试听防爆音留白"})
+                synth_pad = drive_coro(plugin.api_test_synthesize())
+                self.assertEqual(synth_pad["status"], 200)
+                self.assertEqual(synth_pad["body"]["audio_format"], "ogg")
+                self.assertEqual(recorded_silence_ms, [300, 300])
+
+                async def fake_tc_missing(*_args, **_kwargs):
+                    raise audio_utils.FfmpegMissingError("ffmpeg missing")
+
+                plugin.audio_manager.transcode_to_ogg_opus = fake_tc_missing
+                req.set_json({"text": "试听无转码器回退原音频"})
+                synth_fallback = drive_coro(plugin.api_test_synthesize())
+                self.assertEqual(synth_fallback["status"], 200)
+                self.assertTrue(synth_fallback["body"]["ok"])
+
+                req.set_json({"text": "缺少转码器回退原OGG", "umo": "telegram:FriendMessage:888"})
+                resp_raw_ogg = drive_coro(plugin.api_test_send())
+                self.assertEqual(resp_raw_ogg["status"], 200)
+                self.assertFalse(resp_raw_ogg["body"]["degraded"])
+                self.assertEqual(len(tg_client.voice_calls), 3)
+            finally:
+                plugin.audio_manager.transcode_to_ogg_opus = orig_tc
+                plugin.update_config({"leading_silence_ms": 0})
 
             # Now simulate raw WAV fallback without ffmpeg/PyAV -> degraded=True
             wav_provider = FakeTTSProvider(
@@ -851,7 +927,7 @@ class ActiveVoiceTests(unittest.TestCase):
                 self.assertIn("WAV", resp_deg["body"]["degraded_reason"])
                 self.assertEqual(len(ctx.sent_messages), 1)
             finally:
-                audio_utils.AudioManager.resolve_ffmpeg = orig_resolve
+                audio_utils.AudioManager.resolve_ffmpeg = staticmethod(orig_resolve)
                 audio_utils._has_pyav = orig_pyav
                 drive_coro(plugin.terminate())
         finally:
@@ -874,7 +950,9 @@ class ActiveVoiceTests(unittest.TestCase):
             temp_dir=self.temp_dir,
         )
         ctx = STUBS["Context"](providers=[fish], default_provider=fish)
-        cfg = STUBS["AstrBotConfig"]({"enabled": True, "tts_provider_id": "fish_s1"})
+        cfg = STUBS["AstrBotConfig"](
+            {"enabled": True, "tts_provider_id": "fish_s1", "leading_silence_ms": 0}
+        )
         plugin = plugin_main.ActiveVoicePlugin(ctx, cfg)
         plugin.audio_manager = audio_utils.AudioManager(temp_dir=self.temp_dir)
 
@@ -1061,6 +1139,7 @@ class ActiveVoiceTests(unittest.TestCase):
                 "tts_provider_id": "my_fish_tts",
                 "allow_emotion_tags": True,
                 "emotion_tags_fish_only": True,
+                "leading_silence_ms": 0,
             }
         )
         plugin = plugin_main.ActiveVoicePlugin(ctx, cfg)
@@ -1172,6 +1251,7 @@ class ActiveVoiceTests(unittest.TestCase):
                 "session_cooldown_sec": 0,
                 "daily_max_count": 0,
                 "daily_max_chars": 0,
+                "leading_silence_ms": 0,
             }
         )
         plugin = plugin_main.ActiveVoicePlugin(ctx, cfg)

@@ -1,7 +1,7 @@
 {
   "name": "astrbot-active-voice-console",
   "private": true,
-  "version": "1.0.9",
+  "version": "1.0.11",
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit && vite build"

@@ -91,6 +91,12 @@
         "hint": "关闭后将直接发送 TTS 原始音频（部分格式在 Telegram 可能显示为普通音频文件而非波形气泡）。",
         "default": true
       },
+      "leading_silence_ms": {
+        "description": "片头防爆音静音留白（毫秒，0 表示关闭）",
+        "type": "int",
+        "hint": "在语音开头前置静音留白（默认 300ms）并做 15ms 微淡入，解决 Fish Audio 起音过急导致点击语音气泡时首字吞音或爆音的问题。",
+        "default": 300
+      },
       "ffmpeg_path": {
         "description": "ffmpeg 可执行文件名称或绝对路径",
         "type": "string",

@@ -55,7 +55,7 @@ except ImportError:
 
 
 PLUGIN_NAME = "astrbot_plugin_active_voice"
-PLUGIN_VERSION = "1.0.9"
+PLUGIN_VERSION = "1.0.11"
 MAX_PREVIEW_AUDIO_BYTES = 10 * 1024 * 1024  # 10 MB
 
 BASIC_KEYS = (
@@ -76,6 +76,7 @@ BASIC_KEYS = (
 
 ADVANCED_KEYS = (
     "enable_transcode_ogg",
+    "leading_silence_ms",
     "ffmpeg_path",
     "tts_timeout_sec",
     "ffmpeg_timeout_sec",
@@ -102,6 +103,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "allow_emotion_tags": True,
     "emotion_tags_fish_only": True,
     "enable_transcode_ogg": True,
+    "leading_silence_ms": 300,
     "ffmpeg_path": "ffmpeg",
     "tts_timeout_sec": 30,
     "ffmpeg_timeout_sec": 20,
@@ -337,6 +339,7 @@ class ActiveVoicePlugin(Star):
             "allow_emotion_tags": _coerce_bool(_pick("allow_emotion_tags"), True),
             "emotion_tags_fish_only": _coerce_bool(_pick("emotion_tags_fish_only"), True),
             "enable_transcode_ogg": _coerce_bool(_pick("enable_transcode_ogg", True), True),
+            "leading_silence_ms": _coerce_int(_pick("leading_silence_ms", True), 300, 0, 1000),
             "ffmpeg_path": (str(_pick("ffmpeg_path", True) or "ffmpeg").strip() or "ffmpeg"),
             "tts_timeout_sec": _coerce_int(_pick("tts_timeout_sec", True), 30, 3, 180),
             "ffmpeg_timeout_sec": _coerce_int(_pick("ffmpeg_timeout_sec", True), 20, 3, 120),
@@ -411,6 +414,9 @@ class ActiveVoicePlugin(Star):
             ),
             "enable_transcode_ogg": _coerce_bool(
                 merged["enable_transcode_ogg"], current["enable_transcode_ogg"]
+            ),
+            "leading_silence_ms": _coerce_int(
+                merged["leading_silence_ms"], current["leading_silence_ms"], 0, 1000
             ),
             "ffmpeg_path": (
                 str(merged.get("ffmpeg_path") or "ffmpeg").strip() or "ffmpeg"
@@ -956,14 +962,18 @@ class ActiveVoicePlugin(Star):
                 archive_source_path = raw_audio_path
                 archive_mime_type = probe.mime_type
 
-                # Step 4: Async OGG/Opus transcode under semaphore & timeout
-                if cfg["enable_transcode_ogg"] and not probe.is_ogg_opus:
+                # Step 4: Async OGG/Opus transcode (plus leading silence anti-pop padding) under semaphore & timeout
+                need_transcode = cfg["enable_transcode_ogg"] and (
+                    not probe.is_ogg_opus or cfg["leading_silence_ms"] > 0
+                )
+                if need_transcode:
                     tc_start = time.perf_counter_ns()
                     try:
                         transcoded_path = await self.audio_manager.transcode_to_ogg_opus(
                             raw_audio_path,
                             ffmpeg_path=cfg["ffmpeg_path"],
                             timeout_sec=cfg["ffmpeg_timeout_sec"],
+                            leading_silence_ms=cfg["leading_silence_ms"],
                         )
                         transcode_ms = _elapsed_ms(tc_start)
                         final_path = transcoded_path
@@ -974,7 +984,11 @@ class ActiveVoicePlugin(Star):
                         archive_mime_type = "audio/ogg"
                     except FfmpegMissingError as exc:
                         transcode_ms = _elapsed_ms(tc_start)
-                        if cfg["fallback_send_raw_on_no_ffmpeg"]:
+                        if probe.is_ogg_opus:
+                            logger.debug(
+                                f"[{PLUGIN_NAME}] Skip leading silence padding because ffmpeg/PyAV missing; sending raw OGG"
+                            )
+                        elif cfg["fallback_send_raw_on_no_ffmpeg"]:
                             degraded = True
                             degraded_reason = (
                                 f"未检测到 ffmpeg 或 PyAV，已降级发送原始 {probe.fmt.upper()} 音频"
@@ -995,27 +1009,37 @@ class ActiveVoicePlugin(Star):
                             )
                     except TranscodeTimeoutError as exc:
                         transcode_ms = _elapsed_ms(tc_start)
-                        await self._maybe_notify_user(cfg, event, "语音转码超时，我先发文字给你。")
-                        return _record_and_return(
-                            False,
-                            "语音转码超时，请直接改用正常文字回复。",
-                            status="failed",
-                            error_code="ffmpeg_timeout",
-                            error_message=str(exc),
-                            logged_text=spoken_log,
-                        )
+                        if probe.is_ogg_opus:
+                            logger.warning(
+                                f"[{PLUGIN_NAME}] Leading silence padding timed out; falling back to raw OGG"
+                            )
+                        else:
+                            await self._maybe_notify_user(cfg, event, "语音转码超时，我先发文字给你。")
+                            return _record_and_return(
+                                False,
+                                "语音转码超时，请直接改用正常文字回复。",
+                                status="failed",
+                                error_code="ffmpeg_timeout",
+                                error_message=str(exc),
+                                logged_text=spoken_log,
+                            )
                     except TranscodeError as exc:
                         transcode_ms = _elapsed_ms(tc_start)
-                        logger.warning(f"[{PLUGIN_NAME}] ffmpeg transcode failed: {exc}")
-                        await self._maybe_notify_user(cfg, event, "语音转码失败，我先发文字给你。")
-                        return _record_and_return(
-                            False,
-                            "语音转码失败，请直接改用正常文字回复。",
-                            status="failed",
-                            error_code="ffmpeg_error",
-                            error_message=str(exc),
-                            logged_text=spoken_log,
-                        )
+                        if probe.is_ogg_opus:
+                            logger.warning(
+                                f"[{PLUGIN_NAME}] Leading silence padding failed; falling back to raw OGG: {exc}"
+                            )
+                        else:
+                            logger.warning(f"[{PLUGIN_NAME}] ffmpeg transcode failed: {exc}")
+                            await self._maybe_notify_user(cfg, event, "语音转码失败，我先发文字给你。")
+                            return _record_and_return(
+                                False,
+                                "语音转码失败，请直接改用正常文字回复。",
+                                status="failed",
+                                error_code="ffmpeg_error",
+                                error_message=str(exc),
+                                logged_text=spoken_log,
+                            )
 
                 if final_is_ogg_opus and final_path.exists():
                     archive_duration_sec = probe_ogg_opus_duration_sec(final_path)

@@ -16,9 +16,21 @@ except ImportError:
     error_response = None
 
 try:
-    from .audio_utils import clean_voice_text, detect_audio_format
+    from .audio_utils import (
+        FfmpegMissingError,
+        TranscodeError,
+        TranscodeTimeoutError,
+        clean_voice_text,
+        detect_audio_format,
+    )
 except ImportError:
-    from audio_utils import clean_voice_text, detect_audio_format
+    from audio_utils import (
+        FfmpegMissingError,
+        TranscodeError,
+        TranscodeTimeoutError,
+        clean_voice_text,
+        detect_audio_format,
+    )
 
 
 def respond_json(payload: dict[str, Any], status_code: int = 200):
@@ -267,6 +279,9 @@ class ActiveVoiceWebAPI:
             override_pid = body.get("tts_provider_id")
             if override_pid is not None:
                 override_pid = str(override_pid).strip()
+            leading_silence_ms = _coerce_int(
+                body.get("leading_silence_ms"), cfg["leading_silence_ms"], 0, 1000
+            )
 
             cleaned = clean_voice_text(
                 raw_text,
@@ -310,6 +325,7 @@ class ActiveVoiceWebAPI:
             )
 
             raw_audio_path: Path | None = None
+            transcoded_path: Path | None = None
             tts_start = time.perf_counter_ns()
             try:
                 audio_result = await asyncio.wait_for(
@@ -331,20 +347,38 @@ class ActiveVoiceWebAPI:
                     )
 
                 probe = detect_audio_format(raw_audio_path)
-                if probe.size_bytes > self.max_preview_bytes:
+                final_path = raw_audio_path
+                final_probe = probe
+
+                if cfg["enable_transcode_ogg"] and leading_silence_ms > 0:
+                    try:
+                        transcoded_path = await self.plugin.audio_manager.transcode_to_ogg_opus(
+                            raw_audio_path,
+                            ffmpeg_path=cfg["ffmpeg_path"],
+                            timeout_sec=cfg["ffmpeg_timeout_sec"],
+                            leading_silence_ms=leading_silence_ms,
+                        )
+                        final_path = transcoded_path
+                        final_probe = detect_audio_format(transcoded_path)
+                    except (FfmpegMissingError, TranscodeTimeoutError, TranscodeError) as exc:
+                        logger.debug(
+                            f"[{self.plugin_name}] Preview leading-silence transcode skipped, using raw audio: {exc}"
+                        )
+
+                if final_probe.size_bytes > self.max_preview_bytes:
                     return respond_json(
                         {"ok": False, "error": "试听音频体积超过 10MB 限制"},
                         status_code=413,
                     )
 
-                audio_bytes = raw_audio_path.read_bytes()
+                audio_bytes = final_path.read_bytes()
                 audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
                 return respond_json(
                     {
                         "ok": True,
                         "audio_base64": audio_b64,
-                        "mime_type": probe.mime_type,
-                        "audio_format": probe.fmt,
+                        "mime_type": final_probe.mime_type,
+                        "audio_format": final_probe.fmt,
                         "byte_size": len(audio_bytes),
                         "cleaned_text": tts_text,
                         "provider_id": resolved_id,
@@ -363,6 +397,9 @@ class ActiveVoiceWebAPI:
                 logger.warning(f"[{self.plugin_name}] Preview synthesize failed: {exc}")
                 return respond_json({"ok": False, "error": str(exc)}, status_code=500)
             finally:
+                self.plugin.audio_manager.safe_remove_file(
+                    transcoded_path, allow_external_temp=True
+                )
                 self.plugin.audio_manager.safe_remove_file(
                     raw_audio_path, allow_external_temp=True
                 )

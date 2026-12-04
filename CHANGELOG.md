@@ -2,6 +2,19 @@
 
 All notable changes to `astrbot_plugin_active_voice` will be documented in this file.
 
+## [1.0.11] - 2026-12-04
+
+### Improved
+- **升级 OGG/Opus 转码音质为 `64k` + `audio` 模式**：在 `ffmpeg` 与 `PyAV` 双转码路径中将目标码率由 `32k` 提升至 `64k`，并将编码应用模式由 `voip` 切换为 `audio`，完整保留 Fish Audio S3-Pro 的气声、耳语、轻叹等高频空气感细节（每 10 秒仅约 80 KB，几乎不增加服务器 CPU 与带宽开销）。
+- **网页「仅合成试听」同步生效防爆音留白**：控制面板 `api_test_synthesize` 在开启转码与 `leading_silence_ms > 0` 时同样会走片头留白 + `64k` `audio` OGG 处理（缺少转码器时无缝回退原始音频），实现「试听即所得」。
+
+## [1.0.10] - 2026-12-04
+
+### Added
+- **片头防爆音静音留白与微淡入**（`advanced.leading_silence_ms`，默认 `300` ms，可在控制台 `0~1000` ms 自由调节）：
+  - `ffmpeg` 与 `PyAV` 双转码路径均自动在语音开头前置等长纯静音留白，并对人声起音前 `15ms` 做线性微淡入及 `120ms` 尾音保护，彻底消除 Fish Audio 零延迟起音配合移动端/蓝牙耳机播放时的首字爆音与吞字现象。
+  - 若 Fish Audio 原生直出 OGG/Opus 且已开启留白，将自动经过轻量重编码补齐片头留白；当环境中缺少转码器或重编码异常时自动无缝回退直发原始 OGG，不影响送达。
+
 ## [1.0.9] - 2026-12-04
 
 ### Fixed

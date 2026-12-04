@@ -511,6 +511,33 @@ export function RulesCard({
                   className="w-full min-h-[40px] rounded-lg px-2.5 text-xs font-mono input-surface"
                 />
               </div>
+
+              <div className="space-y-1 sm:col-span-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                    片头防爆音静音留白（ms）
+                  </label>
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    默认 300ms + 15ms 微淡入防首字爆音，填 0 关闭
+                  </span>
+                </div>
+                <input
+                  type="number"
+                  min={0}
+                  max={1000}
+                  step={50}
+                  value={config.leading_silence_ms}
+                  onChange={(e) => {
+                    const parsed = Number(e.target.value);
+                    onChange({
+                      leading_silence_ms: Number.isFinite(parsed)
+                        ? Math.max(0, Math.min(1000, Math.round(parsed)))
+                        : 300,
+                    });
+                  }}
+                  className="w-full min-h-[40px] rounded-lg px-2.5 text-xs font-mono input-surface"
+                />
+              </div>
             </div>
 
             <div className="pt-1">

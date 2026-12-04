@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from array import array
 import asyncio
 from dataclasses import asdict, dataclass, field
 import importlib.util
@@ -467,9 +468,25 @@ def _has_pyav() -> bool:
     return importlib.util.find_spec("av") is not None
 
 
-def _transcode_with_pyav_sync(src: Path, dst: Path) -> None:
+def _build_leading_silence_filter(leading_silence_ms: int) -> str:
+    """Build ffmpeg audio filter for anti-pop fade-in and leading/trailing silence."""
+    pad_ms = max(0, min(2000, int(leading_silence_ms or 0)))
+    if pad_ms <= 0:
+        return ""
+    return (
+        "aformat=sample_rates=48000:channel_layouts=mono,"
+        f"afade=t=in:st=0:d=0.015,adelay={pad_ms},apad=pad_len=5760"
+    )
+
+
+def _transcode_with_pyav_sync(src: Path, dst: Path, leading_silence_ms: int = 0) -> None:
     """In-process OGG/Opus fallback transcoding using PyAV (av)."""
     import av  # type: ignore[import-not-found]
+
+    pad_ms = max(0, min(2000, int(leading_silence_ms or 0)))
+    fade_samples = 720  # 15 ms at 48 kHz
+    tail_samples = 5760  # 120 ms tail guard at 48 kHz
+    fade_idx = 0
 
     with av.open(str(src), mode="r") as in_container:
         audio_stream = next(
@@ -481,23 +498,63 @@ def _transcode_with_pyav_sync(src: Path, dst: Path) -> None:
         with av.open(str(dst), mode="w", format="ogg") as out_container:
             out_stream = out_container.add_stream("libopus", rate=48000)
             out_stream.layout = "mono"
-            out_stream.bit_rate = 32000
+            out_stream.bit_rate = 64000
+            try:
+                out_stream.options = {"application": "audio"}
+            except Exception:
+                pass
             resampler = av.AudioResampler(
                 format="s16",
                 layout="mono",
                 rate=48000,
             )
 
+            def _emit_silence(total_samples: int) -> None:
+                rem = max(0, int(total_samples))
+                while rem > 0:
+                    chunk = min(960, rem)
+                    silent = av.AudioFrame(format="s16", layout="mono", samples=chunk)
+                    silent.sample_rate = 48000
+                    silent.planes[0].update(bytes(chunk * 2))
+                    for out_pkt in out_stream.encode(silent):
+                        out_container.mux(out_pkt)
+                    rem -= chunk
+
+            def _apply_fade_in(frame: Any) -> Any:
+                nonlocal fade_idx
+                if pad_ms <= 0 or fade_idx >= fade_samples:
+                    return frame
+                samples = frame.samples
+                if samples <= 0:
+                    return frame
+                buf = array("h")
+                buf.frombytes(bytes(frame.planes[0])[: samples * 2])
+                limit = min(len(buf), fade_samples - fade_idx)
+                for idx in range(limit):
+                    gain = (fade_idx + idx) / fade_samples
+                    buf[idx] = int(buf[idx] * gain)
+                fade_idx += limit
+                frame.planes[0].update(buf.tobytes())
+                return frame
+
+            if pad_ms > 0:
+                _emit_silence(int(48000 * pad_ms / 1000))
+
             for packet in in_container.demux(audio_stream):
                 for frame in packet.decode():
                     frame.pts = None
                     for resampled in resampler.resample(frame):
+                        resampled = _apply_fade_in(resampled)
                         for out_pkt in out_stream.encode(resampled):
                             out_container.mux(out_pkt)
 
             for resampled in resampler.resample(None):
+                resampled = _apply_fade_in(resampled)
                 for out_pkt in out_stream.encode(resampled):
                     out_container.mux(out_pkt)
+
+            if pad_ms > 0:
+                _emit_silence(tail_samples)
 
             for out_pkt in out_stream.encode(None):
                 out_container.mux(out_pkt)
@@ -787,6 +844,7 @@ class AudioManager:
         input_path: str | Path,
         ffmpeg_path: str = "ffmpeg",
         timeout_sec: int = 20,
+        leading_silence_ms: int = 0,
     ) -> Path:
         """Transcode input audio into Telegram-compatible mono OGG/Opus."""
         src = Path(input_path)
@@ -801,13 +859,14 @@ class AudioManager:
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         output_path = self.temp_dir / f"voice_{uuid.uuid4().hex}.ogg"
         timeout = max(1, float(timeout_sec or 20))
+        pad_ms = max(0, min(2000, int(leading_silence_ms or 0)))
 
         semaphore = self._get_semaphore()
         async with semaphore:
             if use_pyav:
                 try:
                     await asyncio.wait_for(
-                        asyncio.to_thread(_transcode_with_pyav_sync, src, output_path),
+                        asyncio.to_thread(_transcode_with_pyav_sync, src, output_path, pad_ms),
                         timeout=timeout,
                     )
                 except asyncio.TimeoutError as exc:
@@ -823,18 +882,23 @@ class AudioManager:
                     raise TranscodeError(f"PyAV transcode failed: {exc}") from exc
             else:
                 proc = None
-                try:
-                    proc = await asyncio.create_subprocess_exec(
-                        resolved,
-                        "-y",
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-i",
-                        str(src),
-                        "-vn",
-                        "-map_metadata",
-                        "-1",
+                cmd = [
+                    resolved,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(src),
+                    "-vn",
+                    "-map_metadata",
+                    "-1",
+                ]
+                af_filter = _build_leading_silence_filter(pad_ms)
+                if af_filter:
+                    cmd.extend(["-af", af_filter])
+                cmd.extend(
+                    [
                         "-ac",
                         "1",
                         "-ar",
@@ -842,14 +906,19 @@ class AudioManager:
                         "-c:a",
                         "libopus",
                         "-b:a",
-                        "32k",
+                        "64k",
                         "-vbr",
                         "on",
                         "-application",
-                        "voip",
+                        "audio",
                         "-f",
                         "ogg",
                         str(output_path),
+                    ]
+                )
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
                     )
@@ -868,7 +937,7 @@ class AudioManager:
                     raise TranscodeTimeoutError(
                         f"ffmpeg transcode timed out after {timeout}s"
                     ) from exc
-                except OSError as exc:
+                except (OSError, RuntimeError) as exc:
                     output_path.unlink(missing_ok=True)
                     raise TranscodeError(f"Failed to start ffmpeg: {exc}") from exc
 

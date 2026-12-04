@@ -184,7 +184,7 @@ export function StatusBento({
                 Telegram 主动语音控制台
               </h1>
               <span className="font-mono text-[11px] px-2 py-0.5 rounded-md panel-subtle text-[var(--text-muted)]">
-                v{status?.plugin_version || "1.0.8"}
+                v{status?.plugin_version || "1.0.10"}
               </span>
             </div>
             <p className="text-xs text-[var(--text-secondary)]">
