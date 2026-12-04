@@ -1,0 +1,86 @@
+{
+  "enabled": {
+    "description": "启用主动发送语音工具（总开关）",
+    "type": "bool",
+    "hint": "关闭后，大模型调用语音工具将被温和拦截并切回文字回复，但仍可在侧边栏控制台测试语音。",
+    "default": true
+  },
+  "tts_provider_id": {
+    "description": "指定 TTS 提供商 ID（如 Fish Audio）",
+    "type": "string",
+    "hint": "推荐填入目标 TTS 提供商 ID（可在侧边栏控制台下拉点选），关闭全局自动 TTS 后仍可正常发语音；留空则自动回退取当前会话默认 TTS。",
+    "default": ""
+  },
+  "trigger_mode": {
+    "description": "触发策略模式",
+    "type": "string",
+    "options": ["ai_autonomous", "explicit_only"],
+    "hint": "ai_autonomous：允许大模型根据情绪氛围与用户需求自主选择发语音（默认）；explicit_only：仅在用户明确要求时调用。",
+    "default": "ai_autonomous"
+  },
+  "max_text_length": {
+    "description": "单次语音最大字符数",
+    "type": "int",
+    "hint": "清洗后超过该长度将拒绝合成，引导大模型精简口语台词。",
+    "default": 180
+  },
+  "clean_markdown": {
+    "description": "合成前自动清理 Markdown 符号、代码块与 URL",
+    "type": "bool",
+    "hint": "避免朗读星号、链接地址或代码符号。",
+    "default": true
+  },
+  "strip_stage_directions": {
+    "description": "合成前自动移除括号或星号包裹的动作描写",
+    "type": "bool",
+    "hint": "例如自动剔除（轻笑）、*叹气*、[小声] 等旁白，避免 TTS 机械念出括号内容。",
+    "default": true
+  },
+  "advanced": {
+    "type": "object",
+    "description": "高级运维与转码设置",
+    "collapsed": true,
+    "items": {
+      "enable_transcode_ogg": {
+        "description": "转换为 Telegram 标准 OGG/Opus 单声道语音格式",
+        "type": "bool",
+        "hint": "关闭后将直接发送 TTS 原始音频（部分格式在 Telegram 可能显示为普通音频文件而非波形气泡）。",
+        "default": true
+      },
+      "ffmpeg_path": {
+        "description": "ffmpeg 可执行文件名称或绝对路径",
+        "type": "string",
+        "hint": "通常保持默认值 ffmpeg 即可，Docker 或自定义部署可填绝对路径。",
+        "default": "ffmpeg"
+      },
+      "tts_timeout_sec": {
+        "description": "TTS 合成超时上限（秒）",
+        "type": "int",
+        "default": 30
+      },
+      "ffmpeg_timeout_sec": {
+        "description": "ffmpeg 转码超时上限（秒）",
+        "type": "int",
+        "hint": "超时后立即强杀并回收子进程，防止低配服务器僵尸进程堆积。",
+        "default": 20
+      },
+      "max_concurrent_transcodes": {
+        "description": "最大并发转码数",
+        "type": "int",
+        "hint": "通过并发信号量保护 1C2G/2C2G 等低配云服务器 CPU 与内存。",
+        "default": 2
+      },
+      "fallback_send_raw_on_no_ffmpeg": {
+        "description": "缺少 ffmpeg 时降级直发原始音频文件",
+        "type": "bool",
+        "default": true
+      },
+      "notify_user_on_failure": {
+        "description": "发送失败时在聊天窗向用户发出轻提示",
+        "type": "bool",
+        "hint": "默认关闭，由大模型自动平滑切回正常文字回复。",
+        "default": false
+      }
+    }
+  }
+}

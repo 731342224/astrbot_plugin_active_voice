@@ -1,0 +1,24 @@
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+.coverage
+
+# Frontend local dev dependencies & temp build caches
+# NOTE: views/console/ MUST remain tracked so Linux servers do not need Node.js.
+frontend/node_modules/
+frontend/.vite/
+frontend/dist/
+
+# Runtime plugin data & release archives
+data/
+*.log
+*.zip
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
