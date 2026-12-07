@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Plus, Save, SlidersHorizontal, X } from "lucide-react";
 import type {
   PluginConfig,
@@ -17,6 +17,86 @@ interface RulesCardProps {
   onChange: (patch: Partial<PluginConfig>) => void;
   onSave: () => void;
   onReset: () => void;
+}
+
+interface NumberFieldProps {
+  value: number;
+  min: number;
+  max: number;
+  fallback: number;
+  step?: number;
+  className?: string;
+  onCommit: (next: number) => void;
+}
+
+function NumberField({
+  value,
+  min,
+  max,
+  fallback,
+  step,
+  className,
+  onCommit,
+}: NumberFieldProps) {
+  const [focused, setFocused] = useState(false);
+  const [text, setText] = useState(() => String(value));
+
+  useEffect(() => {
+    if (!focused) {
+      setText(String(value));
+    }
+  }, [value, focused]);
+
+  const commit = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      const clamped = Math.max(min, Math.min(max, fallback));
+      setText(String(clamped));
+      onCommit(clamped);
+      return;
+    }
+    const parsed = Number(trimmed);
+    const clamped = Number.isFinite(parsed)
+      ? Math.max(min, Math.min(max, Math.round(parsed)))
+      : Math.max(min, Math.min(max, fallback));
+    setText(String(clamped));
+    onCommit(clamped);
+  };
+
+  return (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      step={step}
+      value={focused ? text : String(value)}
+      onFocus={() => {
+        setFocused(true);
+        setText(String(value));
+      }}
+      onChange={(e) => {
+        const next = e.target.value;
+        setText(next);
+        const parsed = Number(next);
+        if (next.trim() !== "" && Number.isFinite(parsed)) {
+          const rounded = Math.round(parsed);
+          if (rounded >= min && rounded <= max) {
+            onCommit(rounded);
+          }
+        }
+      }}
+      onBlur={() => {
+        setFocused(false);
+        commit(text);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          commit(text);
+        }
+      }}
+      className={className}
+    />
+  );
 }
 
 interface SwitchRowProps {
@@ -277,16 +357,12 @@ export function RulesCard({
             <label className="block text-[11px] text-[var(--text-muted)]">
               单会话冷却 (秒)
             </label>
-            <input
-              type="number"
+            <NumberField
               min={0}
               max={86400}
+              fallback={0}
               value={config.session_cooldown_sec}
-              onChange={(e) =>
-                onChange({
-                  session_cooldown_sec: Math.max(0, Math.min(86400, Number(e.target.value) || 0)),
-                })
-              }
+              onCommit={(v) => onChange({ session_cooldown_sec: v })}
               className="w-full min-h-[40px] rounded-xl px-2.5 text-xs font-mono input-surface"
             />
           </div>
@@ -294,16 +370,12 @@ export function RulesCard({
             <label className="block text-[11px] text-[var(--text-muted)]">
               每日次数上限
             </label>
-            <input
-              type="number"
+            <NumberField
               min={0}
               max={10000}
+              fallback={0}
               value={config.daily_max_count}
-              onChange={(e) =>
-                onChange({
-                  daily_max_count: Math.max(0, Math.min(10000, Number(e.target.value) || 0)),
-                })
-              }
+              onCommit={(v) => onChange({ daily_max_count: v })}
               className="w-full min-h-[40px] rounded-xl px-2.5 text-xs font-mono input-surface"
             />
           </div>
@@ -311,16 +383,12 @@ export function RulesCard({
             <label className="block text-[11px] text-[var(--text-muted)]">
               每日字数上限
             </label>
-            <input
-              type="number"
+            <NumberField
               min={0}
               max={1000000}
+              fallback={0}
               value={config.daily_max_chars}
-              onChange={(e) =>
-                onChange({
-                  daily_max_chars: Math.max(0, Math.min(1000000, Number(e.target.value) || 0)),
-                })
-              }
+              onCommit={(v) => onChange({ daily_max_chars: v })}
               className="w-full min-h-[40px] rounded-xl px-2.5 text-xs font-mono input-surface"
             />
           </div>
@@ -370,16 +438,12 @@ export function RulesCard({
               onChange={(e) => onChange({ max_text_length: Number(e.target.value) })}
               className="flex-1 h-1.5 rounded-lg appearance-none cursor-pointer accent-[var(--accent)] bg-[var(--border-strong)]"
             />
-            <input
-              type="number"
+            <NumberField
               min={10}
               max={1000}
+              fallback={180}
               value={config.max_text_length}
-              onChange={(e) =>
-                onChange({
-                  max_text_length: Math.max(10, Math.min(1000, Number(e.target.value) || 180)),
-                })
-              }
+              onCommit={(v) => onChange({ max_text_length: v })}
               className="w-20 min-h-[38px] rounded-lg px-2 text-xs font-mono text-center input-surface"
             />
           </div>
@@ -388,6 +452,12 @@ export function RulesCard({
 
       {/* Cleaning & transcode switches */}
       <div className="panel-subtle rounded-xl px-3.5 py-1">
+        <SwitchRow
+          label="超长台词自动按句拆分发送（最多 2 条）"
+          hint="开启后，超过单次最大字数时尝试沿句末标点自动拆分为最多 2 条语音连续发出"
+          checked={config.auto_split_long_text}
+          onChange={(v) => onChange({ auto_split_long_text: v })}
+        />
         <SwitchRow
           label="剥离 Markdown 符号与 URL"
           hint="过滤代码块、粗体星号、链接网址与列表符号"
@@ -456,19 +526,12 @@ export function RulesCard({
                 <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
                   最大并发转码数
                 </label>
-                <input
-                  type="number"
+                <NumberField
                   min={1}
                   max={8}
+                  fallback={2}
                   value={config.max_concurrent_transcodes}
-                  onChange={(e) =>
-                    onChange({
-                      max_concurrent_transcodes: Math.max(
-                        1,
-                        Math.min(8, Number(e.target.value) || 2)
-                      ),
-                    })
-                  }
+                  onCommit={(v) => onChange({ max_concurrent_transcodes: v })}
                   className="w-full min-h-[40px] rounded-lg px-2.5 text-xs font-mono input-surface"
                 />
               </div>
@@ -477,16 +540,12 @@ export function RulesCard({
                 <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
                   TTS 合成超时（秒）
                 </label>
-                <input
-                  type="number"
+                <NumberField
                   min={3}
                   max={180}
+                  fallback={30}
                   value={config.tts_timeout_sec}
-                  onChange={(e) =>
-                    onChange({
-                      tts_timeout_sec: Math.max(3, Math.min(180, Number(e.target.value) || 30)),
-                    })
-                  }
+                  onCommit={(v) => onChange({ tts_timeout_sec: v })}
                   className="w-full min-h-[40px] rounded-lg px-2.5 text-xs font-mono input-surface"
                 />
               </div>
@@ -495,46 +554,46 @@ export function RulesCard({
                 <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
                   ffmpeg 转码超时（秒）
                 </label>
-                <input
-                  type="number"
+                <NumberField
                   min={3}
                   max={120}
+                  fallback={20}
                   value={config.ffmpeg_timeout_sec}
-                  onChange={(e) =>
-                    onChange({
-                      ffmpeg_timeout_sec: Math.max(
-                        3,
-                        Math.min(120, Number(e.target.value) || 20)
-                      ),
-                    })
-                  }
+                  onCommit={(v) => onChange({ ffmpeg_timeout_sec: v })}
                   className="w-full min-h-[40px] rounded-lg px-2.5 text-xs font-mono input-surface"
                 />
               </div>
 
-              <div className="space-y-1 sm:col-span-2">
+              <div className="space-y-1">
+                <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                  Telegram 发送超时（秒）
+                </label>
+                <NumberField
+                  min={5}
+                  max={120}
+                  fallback={30}
+                  value={config.send_timeout_sec}
+                  onCommit={(v) => onChange({ send_timeout_sec: v })}
+                  className="w-full min-h-[40px] rounded-lg px-2.5 text-xs font-mono input-surface"
+                />
+              </div>
+
+              <div className="space-y-1">
                 <div className="flex items-center justify-between gap-2">
                   <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
                     片头防爆音静音留白（ms）
                   </label>
                   <span className="text-[11px] text-[var(--text-muted)]">
-                    默认 300ms + 15ms 微淡入防首字爆音，填 0 关闭
+                    默认 300ms + 15ms 微淡入，填 0 关闭
                   </span>
                 </div>
-                <input
-                  type="number"
+                <NumberField
                   min={0}
                   max={1000}
                   step={50}
+                  fallback={300}
                   value={config.leading_silence_ms}
-                  onChange={(e) => {
-                    const parsed = Number(e.target.value);
-                    onChange({
-                      leading_silence_ms: Number.isFinite(parsed)
-                        ? Math.max(0, Math.min(1000, Math.round(parsed)))
-                        : 300,
-                    });
-                  }}
+                  onCommit={(v) => onChange({ leading_silence_ms: v })}
                   className="w-full min-h-[40px] rounded-lg px-2.5 text-xs font-mono input-surface"
                 />
               </div>

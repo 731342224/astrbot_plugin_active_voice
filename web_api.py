@@ -106,6 +106,19 @@ def _elapsed_ms(start_ns: int) -> int:
     return max(0, int((time.perf_counter_ns() - start_ns) // 1_000_000))
 
 
+async def _run_blocking(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return fn(*args, **kwargs)
+    return await asyncio.to_thread(fn, *args, **kwargs)
+
+
+def _read_and_b64_encode(path: Path) -> tuple[str, int]:
+    data = path.read_bytes()
+    return base64.b64encode(data).decode("ascii"), len(data)
+
+
 class ActiveVoiceWebAPI:
     """Encapsulates all WebUI control panel HTTP endpoints for ActiveVoicePlugin."""
 
@@ -127,6 +140,7 @@ class ActiveVoiceWebAPI:
             (f"/{self.plugin_name}/history/star", self.plugin.api_history_star, ["POST"], "Toggle starred flag on record"),
             (f"/{self.plugin_name}/history/delete", self.plugin.api_history_delete, ["POST"], "Delete single history record"),
             (f"/{self.plugin_name}/history/clear", self.plugin.api_history_clear, ["POST"], "Clear voice history ledger"),
+            (f"/{self.plugin_name}/history/resend", self.plugin.api_history_resend, ["POST"], "Resend archived history audio"),
         ]
         for route, handler, methods, desc in routes:
             context.register_web_api(route, handler, methods, desc)
@@ -135,7 +149,15 @@ class ActiveVoiceWebAPI:
         try:
             cfg = self.plugin.get_effective_config()
             providers = self.plugin._list_tts_providers()
-            ffmpeg_info = await self.plugin.audio_manager.check_ffmpeg(cfg["ffmpeg_path"])
+            query = getattr(request, "query", None)
+            force = False
+            if query is not None:
+                getter = getattr(query, "get", None)
+                if callable(getter):
+                    force = _coerce_bool(getter("force", False), False)
+            ffmpeg_info = await self.plugin.audio_manager.check_ffmpeg(
+                cfg["ffmpeg_path"], force_refresh=force
+            )
             temp_info = self.plugin.audio_manager.check_temp_dir()
 
             bound_id = cfg["tts_provider_id"]
@@ -172,7 +194,13 @@ class ActiveVoiceWebAPI:
 
     async def api_config(self):
         try:
-            body = await read_json_body()
+            try:
+                body = await read_json_body()
+            except Exception:
+                return respond_json(
+                    {"ok": False, "error": "Invalid JSON body"},
+                    status_code=400,
+                )
             updated = self.plugin.update_config(body)
             return respond_json({"ok": True, "config": updated})
         except ValueError as exc:
@@ -282,6 +310,9 @@ class ActiveVoiceWebAPI:
             leading_silence_ms = _coerce_int(
                 body.get("leading_silence_ms"), cfg["leading_silence_ms"], 0, 1000
             )
+            enable_transcode_ogg = _coerce_bool(
+                body.get("enable_transcode_ogg"), cfg["enable_transcode_ogg"]
+            )
 
             cleaned = clean_voice_text(
                 raw_text,
@@ -349,8 +380,15 @@ class ActiveVoiceWebAPI:
                 probe = detect_audio_format(raw_audio_path)
                 final_path = raw_audio_path
                 final_probe = probe
+                transcoded = False
+                transcode_ms = 0
+                fallback_reason = ""
 
-                if cfg["enable_transcode_ogg"] and leading_silence_ms > 0:
+                need_transcode = enable_transcode_ogg and (
+                    not probe.is_ogg_opus or leading_silence_ms > 0
+                )
+                if need_transcode:
+                    tc_start = time.perf_counter_ns()
                     try:
                         transcoded_path = await self.plugin.audio_manager.transcode_to_ogg_opus(
                             raw_audio_path,
@@ -358,11 +396,22 @@ class ActiveVoiceWebAPI:
                             timeout_sec=cfg["ffmpeg_timeout_sec"],
                             leading_silence_ms=leading_silence_ms,
                         )
+                        transcode_ms = _elapsed_ms(tc_start)
                         final_path = transcoded_path
                         final_probe = detect_audio_format(transcoded_path)
+                        transcoded = True
                     except (FfmpegMissingError, TranscodeTimeoutError, TranscodeError) as exc:
+                        transcode_ms = _elapsed_ms(tc_start)
+                        if not probe.is_ogg_opus:
+                            fallback_reason = (
+                                f"未能转码为 OGG/Opus，已回退试听原始 {probe.fmt.upper()} 音频：{exc}"
+                            )
+                        else:
+                            fallback_reason = (
+                                "未能完成片头留白处理，已回退试听原始 OGG 音频"
+                            )
                         logger.debug(
-                            f"[{self.plugin_name}] Preview leading-silence transcode skipped, using raw audio: {exc}"
+                            f"[{self.plugin_name}] Preview transcode skipped, using raw audio: {exc}"
                         )
 
                 if final_probe.size_bytes > self.max_preview_bytes:
@@ -371,18 +420,20 @@ class ActiveVoiceWebAPI:
                         status_code=413,
                     )
 
-                audio_bytes = final_path.read_bytes()
-                audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
+                audio_b64, byte_size = await _run_blocking(_read_and_b64_encode, final_path)
                 return respond_json(
                     {
                         "ok": True,
                         "audio_base64": audio_b64,
                         "mime_type": final_probe.mime_type,
                         "audio_format": final_probe.fmt,
-                        "byte_size": len(audio_bytes),
+                        "byte_size": byte_size,
                         "cleaned_text": tts_text,
                         "provider_id": resolved_id,
                         "tts_ms": tts_ms,
+                        "transcoded": transcoded,
+                        "transcode_ms": transcode_ms,
+                        "fallback_reason": fallback_reason,
                     }
                 )
             except asyncio.TimeoutError:
@@ -495,15 +546,20 @@ class ActiveVoiceWebAPI:
                 )
 
             audio_path, mime_type, filename = found
-            size = audio_path.stat().st_size
-            if size <= 0 or size > self.max_preview_bytes:
+            try:
+                size = audio_path.stat().st_size
+                if size <= 0 or size > self.max_preview_bytes:
+                    return respond_json(
+                        {"ok": False, "error": "存档语音文件体积超出限制"},
+                        status_code=413,
+                    )
+                audio_b64, byte_size = await _run_blocking(_read_and_b64_encode, audio_path)
+            except FileNotFoundError:
                 return respond_json(
-                    {"ok": False, "error": "存档语音文件体积超出限制"},
-                    status_code=413,
+                    {"ok": False, "error": "该记录未保存语音文件或已被清理"},
+                    status_code=404,
                 )
 
-            audio_bytes = audio_path.read_bytes()
-            audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
             return respond_json(
                 {
                     "ok": True,
@@ -511,7 +567,7 @@ class ActiveVoiceWebAPI:
                     "audio_base64": audio_b64,
                     "mime_type": mime_type,
                     "filename": filename,
-                    "byte_size": len(audio_bytes),
+                    "byte_size": byte_size,
                 }
             )
         except Exception as exc:
@@ -523,18 +579,35 @@ class ActiveVoiceWebAPI:
 
     async def api_history_star(self):
         try:
-            body = await read_json_body()
+            try:
+                body = await read_json_body()
+            except Exception:
+                return respond_json(
+                    {"ok": False, "error": "Invalid JSON body"},
+                    status_code=400,
+                )
             record_id = str(body.get("id") or "").strip()
-            updated = self.plugin.history_store.toggle_star(record_id)
-            if updated is None:
+            res = self.plugin.history_store.toggle_star_detailed(record_id)
+            status = res.get("status")
+            if status == "not_found":
                 return respond_json(
                     {"ok": False, "error": "未找到目标记录"},
                     status_code=404,
                 )
+            if status == "limit_reached":
+                limit = res.get("limit", 50)
+                return respond_json(
+                    {
+                        "ok": False,
+                        "error": f"星标收藏已达上限（{limit} 条），请先取消部分旧收藏",
+                    },
+                    status_code=400,
+                )
             return respond_json(
                 {
                     "ok": True,
-                    "record": updated,
+                    "record": res.get("record"),
+                    "evicted": bool(res.get("evicted")),
                     "archive_stats": self.plugin.history_store.get_archive_stats(),
                 }
             )
@@ -547,7 +620,13 @@ class ActiveVoiceWebAPI:
 
     async def api_history_delete(self):
         try:
-            body = await read_json_body()
+            try:
+                body = await read_json_body()
+            except Exception:
+                return respond_json(
+                    {"ok": False, "error": "Invalid JSON body"},
+                    status_code=400,
+                )
             record_id = str(body.get("id") or "").strip()
             deleted = self.plugin.history_store.delete_record(record_id)
             if not deleted:
@@ -587,6 +666,46 @@ class ActiveVoiceWebAPI:
             )
         except Exception as exc:
             logger.exception(f"[{self.plugin_name}] api_history_clear failed: {exc}")
+            return respond_json(
+                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
+                status_code=500,
+            )
+
+    async def api_history_resend(self):
+        try:
+            try:
+                body = await read_json_body()
+            except Exception:
+                return respond_json(
+                    {"ok": False, "error": "Invalid JSON body"},
+                    status_code=400,
+                )
+            record_id = str(body.get("id") or "").strip()
+            target_umo = str(body.get("umo") or "").strip()
+            if not record_id:
+                return respond_json(
+                    {"ok": False, "error": "缺少记录 ID"},
+                    status_code=400,
+                )
+            result = await self.plugin.resend_history_audio(
+                record_id=record_id, target_umo=target_umo
+            )
+            if not result.ok and not result.record:
+                status_code = 404 if "未保存" in result.message else 400
+                return respond_json(
+                    {"ok": False, "error": result.message},
+                    status_code=status_code,
+                )
+            return respond_json(
+                {
+                    "ok": result.ok,
+                    "message": result.message,
+                    "error": "" if result.ok else result.message,
+                    "record": result.record,
+                }
+            )
+        except Exception as exc:
+            logger.exception(f"[{self.plugin_name}] api_history_resend failed: {exc}")
             return respond_json(
                 {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
                 status_code=500,

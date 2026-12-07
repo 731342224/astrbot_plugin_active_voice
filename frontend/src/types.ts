@@ -11,6 +11,7 @@ export interface PluginConfig {
   daily_max_count: number;
   daily_max_chars: number;
   max_text_length: number;
+  auto_split_long_text: boolean;
   clean_markdown: boolean;
   strip_stage_directions: boolean;
   allow_emotion_tags: boolean;
@@ -20,6 +21,7 @@ export interface PluginConfig {
   ffmpeg_path: string;
   tts_timeout_sec: number;
   ffmpeg_timeout_sec: number;
+  send_timeout_sec: number;
   max_concurrent_transcodes: number;
   fallback_send_raw_on_no_ffmpeg: boolean;
   send_recording_action: boolean;
@@ -108,12 +110,15 @@ export interface SynthesizeResponse {
   cleaned_text?: string;
   provider_id?: string;
   tts_ms?: number;
+  transcoded?: boolean;
+  transcode_ms?: number;
+  fallback_reason?: string;
 }
 
 export interface HistoryRecord {
   id: string;
   timestamp: string;
-  source: "llm_tool" | "panel_test_send" | string;
+  source: "llm_tool" | "panel_test_send" | "panel_resend" | string;
   umo: string;
   text_preview: string;
   full_text?: string;

@@ -17,7 +17,7 @@ import uuid
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _MD_LINK_URL_RE = re.compile(
-    r"\[([^\[\]\n]+)\]\(\s*(?:https?://|www\.|mailto:|tg://)[^)\s]+\s*\)",
+    r"\[([^\[\]\n]+)\]\(\s*(?:https?://|www\.|mailto:|tg://|/|\.\.?/|#|[A-Za-z0-9_./-]+\.[A-Za-z]{2,6}(?:[?#][^\s)]*)?)[^)\s]*\s*\)",
     re.IGNORECASE,
 )
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
@@ -66,34 +66,12 @@ _TAG_HAS_WORD_RE = re.compile(r"[\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 
 DEFAULT_MAX_EMOTION_TAGS: int | None = None
 DEFAULT_MAX_CONSECUTIVE_EMOTION_TAGS = 3
+DEFAULT_MAX_TOTAL_TAG_CHARS = 600
+MAX_RAW_INPUT_CHARS = 50000
 MAX_EMOTION_TAG_CONTENT_LEN = 60
 
 PAIRED_PROSODY_TAGS: frozenset[str] = frozenset(
     {"whisper", "soft", "emphasis", "stress", "forceful", "slow", "fast"}
-)
-
-ALLOWED_EMOTION_TAGS: frozenset[str] = frozenset(
-    {
-        # 基础情绪 (24)
-        "happy", "excited", "delighted", "satisfied", "proud", "grateful",
-        "moved", "relaxed", "calm", "confident", "sad", "depressed",
-        "upset", "frustrated", "angry", "scared", "worried", "nervous",
-        "embarrassed", "disgusted", "surprised", "curious", "empathetic", "sarcastic",
-        # 进阶细腻情绪 (25)
-        "uncertain", "doubtful", "confused", "indifferent", "bored", "disappointed",
-        "regretful", "guilty", "ashamed", "lonely", "nostalgic", "resigned",
-        "anxious", "hysterical", "unhappy", "disdainful", "contemptuous", "jealous",
-        "envious", "hopeful", "optimistic", "pessimistic", "sympathetic", "compassionate",
-        "determined",
-        # 声线与语调控制 (5)
-        "whispering", "soft tone", "in a hurry tone", "shouting", "screaming",
-        # 副语言音效与动作 (17 + 词形兼容)
-        "laughing", "laugh", "chuckling", "chuckle", "sobbing", "sob",
-        "crying loudly", "sighing", "sigh", "gasping", "gasp", "panting",
-        "groaning", "yawning", "yawn", "snoring", "clear throat",
-        # 常见补充高频词
-        "shy", "pause", "breath",
-    }
 )
 
 
@@ -164,6 +142,7 @@ def clean_voice_text(
     allow_emotion_tags: bool = False,
     max_emotion_tags: int | None = DEFAULT_MAX_EMOTION_TAGS,
     max_consecutive_emotion_tags: int = DEFAULT_MAX_CONSECUTIVE_EMOTION_TAGS,
+    max_total_tag_chars: int | None = DEFAULT_MAX_TOTAL_TAG_CHARS,
 ) -> CleanTextResult:
     """Clean spoken text before TTS synthesis without altering semantics.
 
@@ -175,13 +154,16 @@ def clean_voice_text(
     3. Run remaining Markdown/URL removal and stage-direction stripping so
        parenthesis/asterisk/unclosed-HTML cues are cleanly removed.
     4. Compute character limit against ``spoken_text`` (excluding tags) and
-       restore kept tags enforcing per-spot consecutive caps (unlimited total
-       by default).
+       restore kept tags enforcing per-spot consecutive caps and total tag
+       character budget.
     """
     original = text if isinstance(text, str) else str(text or "")
     limit = max(1, int(max_text_length or 180))
     tag_cap: int | None = (
         None if max_emotion_tags is None else max(0, int(max_emotion_tags))
+    )
+    total_tag_chars_cap: int | None = (
+        None if max_total_tag_chars is None else max(0, int(max_total_tag_chars))
     )
     consecutive_cap = max(
         0,
@@ -192,7 +174,10 @@ def clean_voice_text(
         ),
     )
 
-    working = original.replace("\r\n", "\n").replace("\r", "\n")
+    working = original.replace("\x00", "")
+    if len(working) > MAX_RAW_INPUT_CHARS:
+        working = working[:MAX_RAW_INPUT_CHARS]
+    working = working.replace("\r\n", "\n").replace("\r", "\n")
 
     if clean_markdown:
         working = _FENCED_CODE_RE.sub(" ", working)
@@ -228,6 +213,14 @@ def clean_voice_text(
     if clean_markdown:
         working = _MD_LINK_RE.sub(r"\1", working)
         working = _URL_RE.sub(" ", working)
+
+    if not tags_enabled:
+        def _strip_disabled_emotion_tag(match: re.Match[str]) -> str:
+            if _normalize_open_emotion_tag(match.group(1)):
+                return " "
+            return match.group(0)
+
+        working = _EMOTION_TAG_CANDIDATE_RE.sub(_strip_disabled_emotion_tag, working)
 
     stripped_stage = False
     if strip_stage_directions:
@@ -272,13 +265,14 @@ def clean_voice_text(
         restored = ""
     elif bracket_tags or paired_tags:
         kept_total = 0
+        kept_tag_chars = 0
 
         if bracket_tags:
             last_placeholder_end = -1
             consecutive_count = 0
 
             def _filter_bracket_tag(match: re.Match[str]) -> str:
-                nonlocal last_placeholder_end, consecutive_count, kept_total
+                nonlocal last_placeholder_end, consecutive_count, kept_total, kept_tag_chars
                 idx = int(match.group(1))
                 gap = working[last_placeholder_end:match.start()] if last_placeholder_end >= 0 else ""
                 gap = _PAIRED_OPEN_PLACEHOLDER_RE.sub("", gap)
@@ -289,13 +283,21 @@ def clean_voice_text(
                     consecutive_count = 1
                 last_placeholder_end = match.end()
 
-                if (
-                    0 <= idx < len(bracket_tags)
-                    and consecutive_count <= consecutive_cap
-                    and (tag_cap is None or kept_total < tag_cap)
-                ):
-                    kept_total += 1
-                    return f" \x00KEPTEMO{idx}\x00 "
+                if 0 <= idx < len(bracket_tags):
+                    tag_cost = len(bracket_tags[idx]) + 2
+                    within_total_cap = tag_cap is None or kept_total < tag_cap
+                    within_char_cap = (
+                        total_tag_chars_cap is None
+                        or (kept_tag_chars + tag_cost) <= total_tag_chars_cap
+                    )
+                    if (
+                        consecutive_count <= consecutive_cap
+                        and within_total_cap
+                        and within_char_cap
+                    ):
+                        kept_total += 1
+                        kept_tag_chars += tag_cost
+                        return f" \x00KEPTEMO{idx}\x00 "
                 return " "
 
             step_a = _EMOTION_PLACEHOLDER_RE.sub(_filter_bracket_tag, working)
@@ -304,16 +306,24 @@ def clean_voice_text(
 
         if paired_tags:
             def _filter_paired_block(match: re.Match[str]) -> str:
-                nonlocal kept_total
+                nonlocal kept_total, kept_tag_chars
                 idx = int(match.group(1))
                 inner = _MULTI_SPACE_RE.sub(" ", match.group(2)).strip()
                 inner_spoken = _KEPT_EMO_RE.sub(" ", inner)
                 inner_spoken = _MULTI_SPACE_RE.sub(" ", inner_spoken).strip()
                 if not inner_spoken:
                     return inner if inner else " "
-                if 0 <= idx < len(paired_tags) and (tag_cap is None or kept_total < tag_cap):
-                    kept_total += 1
-                    return f"\x00KEPTPAIRO{idx}\x00{inner}\x00KEPTPAIRC{idx}\x00"
+                if 0 <= idx < len(paired_tags):
+                    tag_cost = len(paired_tags[idx]) * 2 + 5
+                    within_total_cap = tag_cap is None or kept_total < tag_cap
+                    within_char_cap = (
+                        total_tag_chars_cap is None
+                        or (kept_tag_chars + tag_cost) <= total_tag_chars_cap
+                    )
+                    if within_total_cap and within_char_cap:
+                        kept_total += 1
+                        kept_tag_chars += tag_cost
+                        return f"\x00KEPTPAIRO{idx}\x00{inner}\x00KEPTPAIRC{idx}\x00"
                 return inner
 
             step_b = _PAIRED_BLOCK_PLACEHOLDER_RE.sub(_filter_paired_block, step_a)
@@ -325,15 +335,24 @@ def clean_voice_text(
         def _render_final_token(match: re.Match[str]) -> str:
             emo_idx, pair_o_idx, pair_c_idx = match.groups()
             if emo_idx is not None:
-                tag = bracket_tags[int(emo_idx)]
-                kept_tags.append(tag)
-                return f" [{tag}] "
+                idx = int(emo_idx)
+                if 0 <= idx < len(bracket_tags):
+                    tag = bracket_tags[idx]
+                    kept_tags.append(tag)
+                    return f" [{tag}] "
+                return ""
             if pair_o_idx is not None:
-                tag = paired_tags[int(pair_o_idx)]
-                kept_tags.append(f"<{tag}>")
-                return f"<{tag}>"
-            tag = paired_tags[int(pair_c_idx)]
-            return f"</{tag}>"
+                idx = int(pair_o_idx)
+                if 0 <= idx < len(paired_tags):
+                    tag = paired_tags[idx]
+                    kept_tags.append(f"<{tag}>")
+                    return f"<{tag}>"
+                return ""
+            idx = int(pair_c_idx)
+            if 0 <= idx < len(paired_tags):
+                tag = paired_tags[idx]
+                return f"</{tag}>"
+            return ""
 
         restored = _FINAL_TOKEN_RE.sub(_render_final_token, step_b)
         restored = _ANY_INTERNAL_PLACEHOLDER_RE.sub("", restored)
@@ -353,6 +372,148 @@ def clean_voice_text(
         preserved_emotion_tags=kept_tags,
         stripped_stage_directions=stripped_stage,
     )
+
+
+_SPLIT_TOKEN_RE = re.compile(
+    r"<\s*(whisper|soft|emphasis|stress|forceful|slow|fast)\s*>([^<>]+?)</\s*\1\s*>|\[[^\[\]\n]{1,60}\]",
+    re.IGNORECASE | re.DOTALL,
+)
+_SENTENCE_END_CHARS = frozenset("。！？!?…")
+_CLAUSE_END_CHARS = frozenset("，,；;、：:")
+
+
+def _tokenize_for_split(cleaned_text: str) -> list[tuple[str, int, bool]]:
+    """Split cleaned text into atomic tokens without breaking emotion or paired tags."""
+    tokens: list[tuple[str, int, bool]] = []
+    pos = 0
+    for match in _SPLIT_TOKEN_RE.finditer(cleaned_text):
+        if match.start() > pos:
+            for ch in cleaned_text[pos : match.start()]:
+                tokens.append((ch, 1, False))
+        full = match.group(0)
+        if full.startswith("<"):
+            inner = _EMOTION_TAG_CANDIDATE_RE.sub(" ", match.group(2))
+            inner = _MULTI_SPACE_RE.sub(" ", inner).strip()
+            tokens.append((full, len(inner), False))
+        else:
+            tokens.append((full, 0, True))
+        pos = match.end()
+    if pos < len(cleaned_text):
+        for ch in cleaned_text[pos:]:
+            tokens.append((ch, 1, False))
+    return tokens
+
+
+def split_voice_text(
+    text: str,
+    *,
+    max_text_length: int = 180,
+    max_chunks: int = 2,
+    clean_markdown: bool = True,
+    strip_stage_directions: bool = True,
+    allow_emotion_tags: bool = False,
+    max_emotion_tags: int | None = DEFAULT_MAX_EMOTION_TAGS,
+    max_consecutive_emotion_tags: int = DEFAULT_MAX_CONSECUTIVE_EMOTION_TAGS,
+) -> list[CleanTextResult]:
+    """Split overlong cleaned voice text along sentence boundaries into <= max_chunks parts."""
+    limit = max(1, int(max_text_length or 180))
+    chunk_cap = max(2, int(max_chunks or 2))
+
+    full_res = clean_voice_text(
+        text,
+        clean_markdown=clean_markdown,
+        strip_stage_directions=strip_stage_directions,
+        max_text_length=limit,
+        allow_emotion_tags=allow_emotion_tags,
+        max_emotion_tags=max_emotion_tags,
+        max_consecutive_emotion_tags=max_consecutive_emotion_tags,
+    )
+    if full_res.is_empty:
+        return []
+    if not full_res.exceeds_limit:
+        return [full_res]
+
+    tokens = _tokenize_for_split(full_res.cleaned_text)
+    if not tokens:
+        return []
+
+    prefix_spoken = [0]
+    for _tok_text, tok_spoken, _is_tag in tokens:
+        prefix_spoken.append(prefix_spoken[-1] + tok_spoken)
+
+    total_spoken = prefix_spoken[-1]
+    if total_spoken <= limit:
+        return [full_res]
+
+    raw_chunks: list[str] = []
+    start_idx = 0
+    n_tokens = len(tokens)
+    for remaining_slots in range(chunk_cap, 0, -1):
+        rem_spoken = total_spoken - prefix_spoken[start_idx]
+        if rem_spoken <= limit:
+            raw_chunks.append("".join(tok[0] for tok in tokens[start_idx:]))
+            start_idx = n_tokens
+            break
+        if remaining_slots == 1:
+            return []
+
+        ideal = rem_spoken / remaining_slots
+        best_idx = -1
+        best_key: tuple[int, float] = (-1, float("inf"))
+
+        for i in range(start_idx + 1, n_tokens):
+            left_spoken = prefix_spoken[i] - prefix_spoken[start_idx]
+            right_spoken = total_spoken - prefix_spoken[i]
+            if left_spoken <= 0 or right_spoken <= 0:
+                continue
+            if left_spoken > limit:
+                break
+            if remaining_slots == 2 and right_spoken > limit:
+                continue
+            if tokens[i - 1][2]:
+                continue
+
+            prev_text = tokens[i - 1][0]
+            next_text = tokens[i][0]
+            last_ch = prev_text[-1] if prev_text else ""
+            if last_ch in _SENTENCE_END_CHARS:
+                tier = 3
+            elif last_ch in _CLAUSE_END_CHARS:
+                tier = 2
+            elif prev_text.isspace() or next_text.isspace():
+                tier = 1
+            else:
+                tier = 0
+
+            key = (tier, -abs(left_spoken - ideal))
+            if best_idx < 0 or key > best_key:
+                best_idx = i
+                best_key = key
+
+        if best_idx < 0:
+            return []
+
+        raw_chunks.append("".join(tok[0] for tok in tokens[start_idx:best_idx]))
+        start_idx = best_idx
+
+    if start_idx < n_tokens or not (1 < len(raw_chunks) <= chunk_cap):
+        return []
+
+    results: list[CleanTextResult] = []
+    for piece in raw_chunks:
+        cleaned_chunk = clean_voice_text(
+            piece,
+            clean_markdown=clean_markdown,
+            strip_stage_directions=strip_stage_directions,
+            max_text_length=limit,
+            allow_emotion_tags=allow_emotion_tags,
+            max_emotion_tags=max_emotion_tags,
+            max_consecutive_emotion_tags=max_consecutive_emotion_tags,
+        )
+        if cleaned_chunk.is_empty or cleaned_chunk.exceeds_limit:
+            return []
+        results.append(cleaned_chunk)
+    return results
 
 
 def detect_audio_format(file_path: str | Path) -> AudioProbeResult:
@@ -453,10 +614,11 @@ def probe_ogg_opus_duration_sec(file_path: str | Path) -> int | None:
         return None
 
     pos = tail.rfind(b"OggS")
+    max_granule = 48000 * 3600 * 12
     while pos >= 0:
-        if pos + 14 <= len(tail):
+        if pos + 14 <= len(tail) and tail[pos + 4] == 0 and (tail[pos + 5] & 0xF8) == 0:
             granule = struct.unpack_from("<q", tail, pos + 6)[0]
-            if granule > 0:
+            if 0 < granule <= max_granule:
                 return max(1, int(round(granule / 48000.0)))
         if pos == 0:
             break
@@ -574,6 +736,11 @@ def _is_temp_path(path: Path) -> bool:
     return any(token in lowered_parts for token in ("tmp", "temp", "tmp_audio"))
 
 
+def _is_valid_ffmpeg_name(path_str: str) -> bool:
+    name = Path(path_str).name.lower()
+    return name.startswith("ffmpeg")
+
+
 class AudioManager:
     """Manages async ffmpeg transcoding, concurrency limits, and temp storage."""
 
@@ -587,6 +754,8 @@ class AudioManager:
         self.temp_dir = self._init_temp_dir(temp_dir, self.fallback_dir)
         self._max_concurrent = max(1, int(max_concurrent_transcodes or 2))
         self._semaphore: asyncio.Semaphore | None = None
+        self._ffmpeg_cache: dict[str, tuple[float, dict]] = {}
+        self._ffmpeg_cache_ttl = 60.0
 
     @staticmethod
     def _init_temp_dir(
@@ -711,11 +880,13 @@ class AudioManager:
     @staticmethod
     def resolve_ffmpeg(ffmpeg_path: str = "ffmpeg") -> str | None:
         configured = (ffmpeg_path or "ffmpeg").strip() or "ffmpeg"
+        if not _is_valid_ffmpeg_name(configured):
+            return None
         candidate = Path(configured)
-        if candidate.is_file():
+        if candidate.is_file() and _is_valid_ffmpeg_name(str(candidate)):
             return str(candidate)
         located = shutil.which(configured)
-        if located:
+        if located and _is_valid_ffmpeg_name(located):
             return located
         if configured == "ffmpeg":
             for common in (
@@ -731,19 +902,27 @@ class AudioManager:
                     import imageio_ffmpeg  # type: ignore[import-not-found]
 
                     bundled = imageio_ffmpeg.get_ffmpeg_exe()
-                    if bundled and Path(bundled).is_file():
+                    if bundled and Path(bundled).is_file() and _is_valid_ffmpeg_name(bundled):
                         return bundled
                 except Exception:
                     pass
         return None
 
-    async def check_ffmpeg(self, ffmpeg_path: str = "ffmpeg") -> dict:
+    async def check_ffmpeg(
+        self, ffmpeg_path: str = "ffmpeg", *, force_refresh: bool = False
+    ) -> dict:
         """Check whether ffmpeg CLI or PyAV fallback is available."""
         configured = (ffmpeg_path or "ffmpeg").strip() or "ffmpeg"
+        now = time.monotonic()
+        if not force_refresh:
+            cached = self._ffmpeg_cache.get(configured)
+            if cached is not None and (now - cached[0]) < self._ffmpeg_cache_ttl:
+                return dict(cached[1])
+
         resolved = self.resolve_ffmpeg(configured)
         if not resolved:
             if _has_pyav():
-                return {
+                result = {
                     "available": True,
                     "engine": "pyav",
                     "configured_path": configured,
@@ -751,17 +930,20 @@ class AudioManager:
                     "version": "PyAV (libopus) 内置转码",
                     "error": "",
                 }
-            return {
-                "available": False,
-                "engine": "none",
-                "configured_path": configured,
-                "resolved_path": "",
-                "version": "",
-                "error": (
-                    f"未检测到 {configured} 或 PyAV；缺少 OGG/Opus 转码时，"
-                    "Telegram 会将原始 WAV/MP3 显示为普通文件而非语音气泡。"
-                ),
-            }
+            else:
+                result = {
+                    "available": False,
+                    "engine": "none",
+                    "configured_path": configured,
+                    "resolved_path": "",
+                    "version": "",
+                    "error": (
+                        f"未检测到 {configured} 或 PyAV；缺少 OGG/Opus 转码时，"
+                        "Telegram 会将原始 WAV/MP3 显示为普通文件而非语音气泡。"
+                    ),
+                }
+            self._ffmpeg_cache[configured] = (now, dict(result))
+            return result
 
         proc = None
         try:
@@ -775,7 +957,7 @@ class AudioManager:
             if proc.returncode != 0:
                 err_text = (stderr or stdout or b"").decode("utf-8", errors="replace").strip()
                 if _has_pyav():
-                    return {
+                    result = {
                         "available": True,
                         "engine": "pyav",
                         "configured_path": configured,
@@ -783,21 +965,24 @@ class AudioManager:
                         "version": "PyAV (libopus) 内置转码",
                         "error": "",
                     }
-                return {
-                    "available": False,
-                    "engine": "none",
-                    "configured_path": configured,
-                    "resolved_path": resolved,
-                    "version": "",
-                    "error": err_text or f"ffmpeg exited with code {proc.returncode}",
-                }
+                else:
+                    result = {
+                        "available": False,
+                        "engine": "none",
+                        "configured_path": configured,
+                        "resolved_path": resolved,
+                        "version": "",
+                        "error": err_text or f"ffmpeg exited with code {proc.returncode}",
+                    }
+                self._ffmpeg_cache[configured] = (now, dict(result))
+                return result
             first_line = (
                 (stdout or b"")
                 .decode("utf-8", errors="replace")
                 .splitlines()[0:1]
             )
             version_line = first_line[0].strip() if first_line else "ffmpeg ready"
-            return {
+            result = {
                 "available": True,
                 "engine": "ffmpeg",
                 "configured_path": configured,
@@ -805,6 +990,8 @@ class AudioManager:
                 "version": version_line,
                 "error": "",
             }
+            self._ffmpeg_cache[configured] = (now, dict(result))
+            return result
         except asyncio.TimeoutError:
             if proc is not None:
                 try:
@@ -812,7 +999,7 @@ class AudioManager:
                 except ProcessLookupError:
                     pass
                 await proc.wait()
-            return {
+            result = {
                 "available": False,
                 "engine": "none",
                 "configured_path": configured,
@@ -820,9 +1007,22 @@ class AudioManager:
                 "version": "",
                 "error": "Timed out while checking ffmpeg -version",
             }
+            self._ffmpeg_cache[configured] = (now, dict(result))
+            return result
+        except asyncio.CancelledError:
+            if proc is not None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            raise
         except OSError as exc:
             if _has_pyav():
-                return {
+                result = {
                     "available": True,
                     "engine": "pyav",
                     "configured_path": configured,
@@ -830,14 +1030,17 @@ class AudioManager:
                     "version": "PyAV (libopus) 内置转码",
                     "error": "",
                 }
-            return {
-                "available": False,
-                "engine": "none",
-                "configured_path": configured,
-                "resolved_path": resolved,
-                "version": "",
-                "error": str(exc),
-            }
+            else:
+                result = {
+                    "available": False,
+                    "engine": "none",
+                    "configured_path": configured,
+                    "resolved_path": resolved,
+                    "version": "",
+                    "error": str(exc),
+                }
+            self._ffmpeg_cache[configured] = (now, dict(result))
+            return result
 
     async def transcode_to_ogg_opus(
         self,
@@ -861,25 +1064,32 @@ class AudioManager:
         timeout = max(1, float(timeout_sec or 20))
         pad_ms = max(0, min(2000, int(leading_silence_ms or 0)))
 
-        semaphore = self._get_semaphore()
-        async with semaphore:
-            if use_pyav:
+        async def _run_pyav() -> None:
+            try:
                 try:
+                    asyncio.get_running_loop()
                     await asyncio.wait_for(
                         asyncio.to_thread(_transcode_with_pyav_sync, src, output_path, pad_ms),
                         timeout=timeout,
                     )
-                except asyncio.TimeoutError as exc:
-                    output_path.unlink(missing_ok=True)
-                    raise TranscodeTimeoutError(
-                        f"PyAV transcode timed out after {timeout}s"
-                    ) from exc
-                except TranscodeError:
-                    output_path.unlink(missing_ok=True)
-                    raise
-                except Exception as exc:
-                    output_path.unlink(missing_ok=True)
-                    raise TranscodeError(f"PyAV transcode failed: {exc}") from exc
+                except RuntimeError:
+                    _transcode_with_pyav_sync(src, output_path, pad_ms)
+            except asyncio.TimeoutError as exc:
+                output_path.unlink(missing_ok=True)
+                raise TranscodeTimeoutError(
+                    f"PyAV transcode timed out after {timeout}s"
+                ) from exc
+            except TranscodeError:
+                output_path.unlink(missing_ok=True)
+                raise
+            except Exception as exc:
+                output_path.unlink(missing_ok=True)
+                raise TranscodeError(f"PyAV transcode failed: {exc}") from exc
+
+        semaphore = self._get_semaphore()
+        async with semaphore:
+            if use_pyav:
+                await _run_pyav()
             else:
                 proc = None
                 cmd = [
@@ -937,20 +1147,39 @@ class AudioManager:
                     raise TranscodeTimeoutError(
                         f"ffmpeg transcode timed out after {timeout}s"
                     ) from exc
-                except (OSError, RuntimeError) as exc:
+                except asyncio.CancelledError:
+                    if proc is not None:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            await proc.wait()
+                        except Exception:
+                            pass
+                    output_path.unlink(missing_ok=True)
+                    raise
+                except OSError as exc:
+                    if _has_pyav():
+                        output_path.unlink(missing_ok=True)
+                        await _run_pyav()
+                    else:
+                        output_path.unlink(missing_ok=True)
+                        raise TranscodeError(f"Failed to start ffmpeg: {exc}") from exc
+                except RuntimeError as exc:
                     output_path.unlink(missing_ok=True)
                     raise TranscodeError(f"Failed to start ffmpeg: {exc}") from exc
-
-                if proc.returncode != 0:
-                    err_msg = (
-                        (stderr or stdout or b"")
-                        .decode("utf-8", errors="replace")
-                        .strip()
-                    )
-                    output_path.unlink(missing_ok=True)
-                    raise TranscodeError(
-                        err_msg or f"ffmpeg exited with status {proc.returncode}"
-                    )
+                else:
+                    if proc.returncode != 0:
+                        err_msg = (
+                            (stderr or stdout or b"")
+                            .decode("utf-8", errors="replace")
+                            .strip()
+                        )
+                        output_path.unlink(missing_ok=True)
+                        raise TranscodeError(
+                            err_msg or f"ffmpeg exited with status {proc.returncode}"
+                        )
 
             if not output_path.exists() or output_path.stat().st_size == 0:
                 output_path.unlink(missing_ok=True)

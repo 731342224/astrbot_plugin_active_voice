@@ -2,6 +2,27 @@
 
 All notable changes to `astrbot_plugin_active_voice` will be documented in this file.
 
+## [1.1.0] - 2026-12-07
+
+### Fixed
+- **修复「网页试听」误销毁账本音频缓存**：`handleSynthesize` 不再错误 revoke 账本 `historyAudioUrlsRef` 的 Blob URL，避免试听后账本「播放/下载」静默失效。
+- **消除活跃会话落盘阻塞事件循环**：`_observe_active_session` 仅记录 Telegram 会话并通过后台线程 + 60 秒去重节流写入 `recent_sessions.json`。
+- **修复 Telegram 自定义平台 ID、多 Bot 串号与论坛 Topic 丢失**：新增 `is_telegram_session` 识别自定义适配器 ID，双轮精确匹配避免多 Bot 串发，补全论坛群 `message_thread_id`，并在引用消息已被撤回时自动去掉 `reply_to_message_id` 重试一次。
+- **修复并发工具调用绕过冷却与每日配额**：新增按会话 `asyncio.Lock` 串行锁与在途配额原子占位（`self._guard_lock`）；同时修正面板测发不再误触发 AI 对话冷却。
+- **修复账本并发归档竞态与星标边界缺陷**：音频存档与孤儿清理统一纳入 `_lock`（跳过 `.tmp_`）；`voice_history.json` 损坏时自动备份并跳过孤儿清理保护音频；50 条星标上限改为返回明确提示（HTTP 400）而非静默删旧收藏；取消超出 30 条窗口的旧星标改为返回 `evicted: true`（HTTP 200）而非 404。
+- **修复文本清洗与音频转码边界漏洞**：清洗 `\x00` 与超长输入并加下标越界保护；修复相对路径 Markdown 链接（如 `[点击](/docs)`）被误识别为情绪标签；关闭 `allow_emotion_tags` 时无论旁白开关是否开启均剥离 `[...]` 情绪标签；增加总标签字符预算保护（600 字符）；校验 `OggS` 页头防止时长误解析；校验 `ffmpeg_path` 可执行文件名；`ffmpeg` 启动报 `OSError` 时同步回退 `PyAV`，`CancelledError` 时强杀并回收子进程。
+- **修复控制面板交互与稳定性细节**：修复数字输入框输入中途被强制夹紧导致难以手敲数字的问题；`api_test_synthesize` 与前端同步 `leading_silence_ms` / `enable_transcode_ogg`；对 `preview-clean`、`history` 和页签切回增加防乱序与节流；`terminate()` 仅清理当前插件实例注册，避免热重载误删新实例。
+
+### Added
+- **动态隐藏工具与注入字数上限（`@filter.on_llm_request`）**：当开关关闭、非 Telegram 平台、群聊受限、不在白名单、处于冷却期或当日配额耗尽时自动从当次请求工具集移除 `send_voice_message`，并实时在工具描述中声明 `max_text_length`。
+- **超长台词自动按句拆分发送（`auto_split_long_text`）**：可选开启，超过单次最大字符数时沿句末标点拆分为最多 2 条语音连续发送（不切断 `[...]` 与 `<tag>...</tag>`）。
+- **Telegram 发送超时护栏（`advanced.send_timeout_sec`）**：默认 30 秒，防止上传网络挂起。
+- **账本「一键重发」与「填入工作台」**：新增 `POST /<plugin>/history/resend` 直接重发已存档音频（零 TTS 消耗），并支持一键回填台词到工作台。
+- **iOS/Safari 音频播放兼容提示与双播放器互斥**：捕获浏览器不支持 OGG/Opus 解码异常并给出明确引导提示，防止点播放毫无反应。
+
+### Improved
+- **`check_ffmpeg` 60 秒结果缓存**：常规刷新与状态检查复用缓存，仅点「重新体检」时强刷检测子进程；历史音频与试听 Base64 读取下沉至工作线程。
+
 ## [1.0.11] - 2026-12-04
 
 ### Improved

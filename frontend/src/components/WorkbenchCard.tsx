@@ -17,6 +17,7 @@ interface WorkbenchCardProps {
   preview: CleanPreviewResponse | null;
   previewLoading: boolean;
   allowEmotionTags: boolean;
+  configDirty: boolean;
   targetUmo: string;
   onTargetUmoChange: (next: string) => void;
   recentSessions: RecentSession[];
@@ -152,6 +153,7 @@ export function WorkbenchCard({
   preview,
   previewLoading,
   allowEmotionTags,
+  configDirty,
   targetUmo,
   onTargetUmoChange,
   recentSessions,
@@ -422,6 +424,13 @@ export function WorkbenchCard({
           <span>{sending ? "发送中..." : "测发到 TG"}</span>
         </button>
       </div>
+
+      {configDirty && (
+        <div className="flex items-center gap-1.5 text-[11px] text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2.5 py-1.5">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span>检测到下方规则有未保存修改；「测发到 TG」将按当前已保存配置执行。</span>
+        </div>
+      )}
 
       {previewAudio && (
         <AudioPlayer

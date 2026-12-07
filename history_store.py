@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import threading
+import time
 import uuid
 
 
@@ -70,19 +71,30 @@ class HistoryStore:
         self.max_records = max(1, int(max_records or 30))
         self.max_sessions = max(1, int(max_sessions or 20))
         self._lock = threading.Lock()
+        self._session_last_written: dict[str, tuple[str, str, float]] = {}
 
     @staticmethod
-    def _read_json_list(path: Path) -> list[dict]:
+    def _read_json_list_checked(path: Path) -> tuple[list[dict], bool]:
         if not path.exists() or not path.is_file():
-            return []
+            return [], False
         try:
             raw = path.read_text(encoding="utf-8")
             data = json.loads(raw)
             if isinstance(data, list):
-                return [item for item in data if isinstance(item, dict)]
+                return [item for item in data if isinstance(item, dict)], False
         except (OSError, ValueError, TypeError):
-            return []
-        return []
+            pass
+        try:
+            backup_path = path.with_name(f"{path.name}.corrupt.{int(time.time())}")
+            shutil.copyfile(path, backup_path)
+        except OSError:
+            pass
+        return [], True
+
+    @classmethod
+    def _read_json_list(cls, path: Path) -> list[dict]:
+        records, _ = cls._read_json_list_checked(path)
+        return records
 
     @staticmethod
     def _read_json_dict(path: Path) -> dict:
@@ -102,14 +114,18 @@ class HistoryStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = path.with_name(f"{path.name}.tmp.{uuid.uuid4().hex}")
         encoded = json.dumps(payload, ensure_ascii=False, indent=2)
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            fh.write(encoded)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_path, path)
+        try:
+            with tmp_path.open("w", encoding="utf-8") as fh:
+                fh.write(encoded)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp_path, path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     def _safe_audio_path(self, filename: str) -> Path | None:
         clean_name = (filename or "").strip()
@@ -174,7 +190,7 @@ class HistoryStore:
             return
         try:
             for entry in self.audio_dir.iterdir():
-                if not entry.is_file():
+                if not entry.is_file() or entry.name.startswith(".tmp_"):
                     continue
                 if entry.name not in keep_names:
                     entry.unlink(missing_ok=True)
@@ -224,41 +240,41 @@ class HistoryStore:
         emotion_tags: list[str] | None = None,
     ) -> dict:
         record_id = uuid.uuid4().hex[:12]
-        has_audio, audio_filename, resolved_mime, audio_size = self._archive_audio_file(
-            record_id=record_id,
-            source_path=audio_source_path,
-            audio_format=audio_format,
-            audio_mime_type=audio_mime_type,
-        )
-
-        record = {
-            "id": record_id,
-            "timestamp": _now_iso(),
-            "source": source or "llm_tool",
-            "umo": umo or "",
-            "text_preview": _truncate_preview(text, limit=80),
-            "full_text": _normalize_full_text(text, limit=1200),
-            "text_length": len(text or ""),
-            "provider_id": provider_id or "",
-            "status": status or "failed",
-            "error_code": error_code or "",
-            "error_message": error_message or "",
-            "duration_ms": max(0, int(duration_ms)),
-            "tts_ms": max(0, int(tts_ms)),
-            "transcode_ms": max(0, int(transcode_ms)),
-            "send_ms": max(0, int(send_ms)),
-            "transcoded": bool(transcoded),
-            "audio_format": audio_format or "",
-            "has_audio": has_audio,
-            "audio_filename": audio_filename,
-            "audio_mime_type": resolved_mime,
-            "audio_size_bytes": audio_size,
-            "audio_duration_sec": audio_duration_sec if has_audio else None,
-            "emotion_tags": list(emotion_tags or []),
-            "starred": False,
-        }
         with self._lock:
-            records = self._read_json_list(self.history_file)
+            has_audio, audio_filename, resolved_mime, audio_size = self._archive_audio_file(
+                record_id=record_id,
+                source_path=audio_source_path,
+                audio_format=audio_format,
+                audio_mime_type=audio_mime_type,
+            )
+
+            record = {
+                "id": record_id,
+                "timestamp": _now_iso(),
+                "source": source or "llm_tool",
+                "umo": umo or "",
+                "text_preview": _truncate_preview(text, limit=80),
+                "full_text": _normalize_full_text(text, limit=1200),
+                "text_length": len(text or ""),
+                "provider_id": provider_id or "",
+                "status": status or "failed",
+                "error_code": error_code or "",
+                "error_message": error_message or "",
+                "duration_ms": max(0, int(duration_ms)),
+                "tts_ms": max(0, int(tts_ms)),
+                "transcode_ms": max(0, int(transcode_ms)),
+                "send_ms": max(0, int(send_ms)),
+                "transcoded": bool(transcoded),
+                "audio_format": audio_format or "",
+                "has_audio": has_audio,
+                "audio_filename": audio_filename,
+                "audio_mime_type": resolved_mime,
+                "audio_size_bytes": audio_size,
+                "audio_duration_sec": audio_duration_sec if has_audio else None,
+                "emotion_tags": list(emotion_tags or []),
+                "starred": False,
+            }
+            records, corrupted = self._read_json_list_checked(self.history_file)
             records.insert(0, record)
             kept, evicted = self._apply_retention_locked(records)
             self._atomic_write_json(self.history_file, kept)
@@ -269,9 +285,10 @@ class HistoryStore:
                     old_path = self._safe_audio_path(old_name)
                     if old_path is not None:
                         old_path.unlink(missing_ok=True)
-            self._prune_orphan_audio_locked(kept)
+            if not corrupted:
+                self._prune_orphan_audio_locked(kept)
 
-        return self._sanitize_public_record(record)
+            return self._sanitize_public_record(record)
 
     def _sanitize_public_record(self, item: dict) -> dict:
         out = dict(item)
@@ -306,19 +323,43 @@ class HistoryStore:
 
         return [self._sanitize_public_record(item) for item in records[:max_items]]
 
-    def toggle_star(self, record_id: str) -> dict | None:
+    def get_record(self, record_id: str) -> dict | None:
         clean_id = (record_id or "").strip().lower()
         if not _RECORD_ID_RE.fullmatch(clean_id):
             return None
         with self._lock:
             records = self._read_json_list(self.history_file)
+            target = next(
+                (item for item in records if str(item.get("id") or "").lower() == clean_id),
+                None,
+            )
+            return self._sanitize_public_record(target) if target is not None else None
+
+    def toggle_star_detailed(self, record_id: str) -> dict:
+        clean_id = (record_id or "").strip().lower()
+        if not _RECORD_ID_RE.fullmatch(clean_id):
+            return {"status": "not_found", "record": None, "evicted": False}
+        with self._lock:
+            records, corrupted = self._read_json_list_checked(self.history_file)
             target_idx = next(
                 (i for i, item in enumerate(records) if str(item.get("id") or "").lower() == clean_id),
                 None,
             )
             if target_idx is None:
-                return None
-            records[target_idx]["starred"] = not bool(records[target_idx].get("starred", False))
+                return {"status": "not_found", "record": None, "evicted": False}
+
+            currently_starred = bool(records[target_idx].get("starred", False))
+            if not currently_starred:
+                starred_count = sum(1 for item in records if bool(item.get("starred", False)))
+                if starred_count >= MAX_STARRED_RECORDS:
+                    return {
+                        "status": "limit_reached",
+                        "limit": MAX_STARRED_RECORDS,
+                        "record": None,
+                        "evicted": False,
+                    }
+
+            records[target_idx]["starred"] = not currently_starred
             kept, evicted = self._apply_retention_locked(records)
             self._atomic_write_json(self.history_file, kept)
             for old in evicted:
@@ -327,19 +368,29 @@ class HistoryStore:
                     old_path = self._safe_audio_path(old_name)
                     if old_path is not None:
                         old_path.unlink(missing_ok=True)
-            self._prune_orphan_audio_locked(kept)
+            if not corrupted:
+                self._prune_orphan_audio_locked(kept)
             updated = next(
                 (item for item in kept if str(item.get("id") or "").lower() == clean_id),
                 None,
             )
-            return self._sanitize_public_record(updated) if updated is not None else None
+            if updated is None:
+                return {"status": "ok", "record": None, "evicted": True}
+            return {
+                "status": "ok",
+                "record": self._sanitize_public_record(updated),
+                "evicted": False,
+            }
+
+    def toggle_star(self, record_id: str) -> dict | None:
+        return self.toggle_star_detailed(record_id).get("record")
 
     def delete_record(self, record_id: str) -> bool:
         clean_id = (record_id or "").strip().lower()
         if not _RECORD_ID_RE.fullmatch(clean_id):
             return False
         with self._lock:
-            records = self._read_json_list(self.history_file)
+            records, corrupted = self._read_json_list_checked(self.history_file)
             kept: list[dict] = []
             removed: dict | None = None
             for item in records:
@@ -355,7 +406,8 @@ class HistoryStore:
                 old_path = self._safe_audio_path(old_name)
                 if old_path is not None:
                     old_path.unlink(missing_ok=True)
-            self._prune_orphan_audio_locked(kept)
+            if not corrupted:
+                self._prune_orphan_audio_locked(kept)
             return True
 
     def get_audio_file(self, record_id: str) -> tuple[Path, str, str] | None:
@@ -401,7 +453,7 @@ class HistoryStore:
 
     def clear(self, keep_starred: bool = True) -> dict:
         with self._lock:
-            records = self._read_json_list(self.history_file)
+            records, corrupted = self._read_json_list_checked(self.history_file)
             if keep_starred:
                 kept = [item for item in records if bool(item.get("starred", False))]
                 removed_count = len(records) - len(kept)
@@ -410,7 +462,8 @@ class HistoryStore:
                 removed_count = len(records)
 
             self._atomic_write_json(self.history_file, kept)
-            self._prune_orphan_audio_locked(kept)
+            if not corrupted:
+                self._prune_orphan_audio_locked(kept)
         return {"cleared": removed_count, "kept_starred": len(kept)}
 
     def get_today_usage(self) -> dict:
@@ -441,22 +494,49 @@ class HistoryStore:
             self._atomic_write_json(self.usage_file, next_data)
         return next_data
 
-    def record_session(self, umo: str, platform: str = "", label: str = "") -> None:
+    def record_session(
+        self,
+        umo: str,
+        platform: str = "",
+        label: str = "",
+        *,
+        min_interval_sec: float = 0.0,
+    ) -> None:
         clean_umo = (umo or "").strip()
         if not clean_umo:
             return
-        entry = {
-            "umo": clean_umo,
-            "platform": (platform or "").strip(),
-            "label": (label or "").strip() or clean_umo,
-            "last_seen": _now_iso(),
-        }
+        clean_platform = (platform or "").strip()
+        clean_label = (label or "").strip() or clean_umo
+        now = time.monotonic()
+
         with self._lock:
+            if min_interval_sec > 0:
+                cached = self._session_last_written.get(clean_umo)
+                if (
+                    cached is not None
+                    and cached[0] == clean_platform
+                    and cached[1] == clean_label
+                    and (now - cached[2]) < min_interval_sec
+                ):
+                    return
+
+            entry = {
+                "umo": clean_umo,
+                "platform": clean_platform,
+                "label": clean_label,
+                "last_seen": _now_iso(),
+            }
             sessions = self._read_json_list(self.sessions_file)
             filtered = [item for item in sessions if item.get("umo") != clean_umo]
             filtered.insert(0, entry)
             filtered = filtered[: self.max_sessions]
             self._atomic_write_json(self.sessions_file, filtered)
+            self._session_last_written[clean_umo] = (clean_platform, clean_label, now)
+            if len(self._session_last_written) > self.max_sessions * 2:
+                kept_umos = {str(s.get("umo") or "") for s in filtered}
+                for key in list(self._session_last_written.keys()):
+                    if key not in kept_umos:
+                        self._session_last_written.pop(key, None)
 
     def list_sessions(self) -> list[dict]:
         with self._lock:

@@ -30,6 +30,7 @@ const DEFAULT_CONFIG: PluginConfig = {
   daily_max_count: 0,
   daily_max_chars: 0,
   max_text_length: 180,
+  auto_split_long_text: false,
   clean_markdown: true,
   strip_stage_directions: true,
   allow_emotion_tags: true,
@@ -39,6 +40,7 @@ const DEFAULT_CONFIG: PluginConfig = {
   ffmpeg_path: "ffmpeg",
   tts_timeout_sec: 30,
   ffmpeg_timeout_sec: 20,
+  send_timeout_sec: 30,
   max_concurrent_transcodes: 2,
   fallback_send_raw_on_no_ffmpeg: true,
   send_recording_action: true,
@@ -62,6 +64,7 @@ const CONFIG_KEYS: (keyof PluginConfig)[] = [
   "daily_max_count",
   "daily_max_chars",
   "max_text_length",
+  "auto_split_long_text",
   "clean_markdown",
   "strip_stage_directions",
   "allow_emotion_tags",
@@ -71,6 +74,7 @@ const CONFIG_KEYS: (keyof PluginConfig)[] = [
   "ffmpeg_path",
   "tts_timeout_sec",
   "ffmpeg_timeout_sec",
+  "send_timeout_sec",
   "max_concurrent_transcodes",
   "fallback_send_raw_on_no_ffmpeg",
   "send_recording_action",
@@ -139,12 +143,16 @@ export function App() {
   const [downloadingAudioId, setDownloadingAudioId] = useState<string | null>(null);
   const [starringId, setStarringId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [resendingId, setResendingId] = useState<string | null>(null);
 
   const [toast, setToast] = useState<ToastState | null>(null);
   const [bridgeError, setBridgeError] = useState<string>("");
   const toastTimerRef = useRef<number | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const historyAudioUrlsRef = useRef<Record<string, string>>({});
+  const previewSeqRef = useRef(0);
+  const historySeqRef = useRef(0);
+  const lastResumeRef = useRef(0);
 
   const showToast = useCallback((type: "ok" | "warn" | "err", text: string) => {
     setToast({ type, text });
@@ -157,6 +165,7 @@ export function App() {
   }, []);
 
   const loadHistory = useCallback(async (filter: HistoryFilter) => {
+    const seq = ++historySeqRef.current;
     setHistoryLoading(true);
     try {
       const res = await apiGet<{
@@ -165,6 +174,7 @@ export function App() {
         archive_stats?: ArchiveStats;
         today_usage?: { date: string; count: number; chars: number };
       }>("history", { status: filter });
+      if (seq !== historySeqRef.current) return;
       setHistoryRecords(res.records || []);
       if (res.archive_stats) {
         setArchiveStats(res.archive_stats);
@@ -173,17 +183,24 @@ export function App() {
         setStatus((prev) => (prev ? { ...prev, today_usage: res.today_usage } : prev));
       }
     } catch (err) {
-      showToast("err", err instanceof Error ? err.message : "加载账本失败");
+      if (seq === historySeqRef.current) {
+        showToast("err", err instanceof Error ? err.message : "加载账本失败");
+      }
     } finally {
-      setHistoryLoading(false);
+      if (seq === historySeqRef.current) {
+        setHistoryLoading(false);
+      }
     }
   }, [showToast]);
 
   const loadStatus = useCallback(
-    async (syncDraftConfig = true) => {
+    async (syncDraftConfig = true, forceCheck = false) => {
       setRefreshing(true);
       try {
-        const res = await apiGet<StatusResponse>("status");
+        const res = await apiGet<StatusResponse>(
+          "status",
+          forceCheck ? { force: 1 } : undefined
+        );
         setStatus(res);
         setSavedConfig(res.config);
         setBridgeError("");
@@ -192,7 +209,10 @@ export function App() {
         }
         setTargetUmo((prev) => {
           if (prev.trim()) return prev;
-          return res.recent_sessions?.[0]?.umo ?? "";
+          const tgSession = res.recent_sessions?.find(
+            (s) => (s.platform || "").toLowerCase() === "telegram"
+          );
+          return tgSession?.umo ?? res.recent_sessions?.[0]?.umo ?? "";
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : "无法连接到插件后端";
@@ -241,10 +261,12 @@ export function App() {
 
   useEffect(() => {
     const onResume = () => {
-      if (document.visibilityState === "visible" && !dirty) {
-        void loadStatus(true);
-        void loadHistory(historyFilter);
-      }
+      if (document.visibilityState !== "visible" || dirty) return;
+      const now = Date.now();
+      if (now - lastResumeRef.current < 1500) return;
+      lastResumeRef.current = now;
+      void loadStatus(true, false);
+      void loadHistory(historyFilter);
     };
     window.addEventListener("focus", onResume);
     document.addEventListener("visibilitychange", onResume);
@@ -256,6 +278,7 @@ export function App() {
 
   // Debounced preview-clean call using backend single source of truth
   useEffect(() => {
+    const seq = ++previewSeqRef.current;
     const timer = window.setTimeout(async () => {
       setPreviewLoading(true);
       try {
@@ -268,11 +291,15 @@ export function App() {
           emotion_tags_fish_only: draftConfig.emotion_tags_fish_only,
           tts_provider_id: draftConfig.tts_provider_id,
         });
-        setPreview(res);
+        if (seq === previewSeqRef.current) {
+          setPreview(res);
+        }
       } catch {
         // Fallback preview omitted on initial offline error; bridgeError banner informs user.
       } finally {
-        setPreviewLoading(false);
+        if (seq === previewSeqRef.current) {
+          setPreviewLoading(false);
+        }
       }
     }, 220);
     return () => window.clearTimeout(timer);
@@ -345,6 +372,8 @@ export function App() {
         max_text_length: draftConfig.max_text_length,
         allow_emotion_tags: draftConfig.allow_emotion_tags,
         emotion_tags_fish_only: draftConfig.emotion_tags_fish_only,
+        leading_silence_ms: draftConfig.leading_silence_ms,
+        enable_transcode_ogg: draftConfig.enable_transcode_ogg,
       });
       if (!res.ok || !res.audio_base64) {
         throw new Error(res.error || "试听合成失败");
@@ -352,10 +381,6 @@ export function App() {
       if (audioUrlRef.current) {
         URL.revokeObjectURL(audioUrlRef.current);
       }
-      Object.values(historyAudioUrlsRef.current).forEach((url) => {
-        URL.revokeObjectURL(url);
-      });
-      historyAudioUrlsRef.current = {};
       const nextUrl = base64ToBlobUrl(
         res.audio_base64,
         res.mime_type || "audio/ogg"
@@ -368,7 +393,11 @@ export function App() {
         ttsMs: res.tts_ms || 0,
         providerId: res.provider_id || "",
       });
-      showToast("ok", "合成完成，可点击播放器试听");
+      if (res.fallback_reason) {
+        showToast("warn", res.fallback_reason);
+      } else {
+        showToast("ok", "合成完成，可点击播放器试听");
+      }
     } catch (err) {
       showToast("err", err instanceof Error ? err.message : "网页试听合成失败");
     } finally {
@@ -447,19 +476,58 @@ export function App() {
     try {
       const res = await apiPost<{
         ok: boolean;
-        record: HistoryRecord;
+        record: HistoryRecord | null;
+        evicted?: boolean;
         archive_stats?: ArchiveStats;
       }>("history/star", { id: rec.id });
       if (res.archive_stats) {
         setArchiveStats(res.archive_stats);
       }
       await loadHistory(historyFilter);
-      showToast("ok", res.record.starred ? "已星标收藏（清空时自动保留）" : "已取消收藏");
+      if (res.evicted) {
+        showToast("ok", "已取消收藏，该旧记录已移出滚动窗口");
+      } else if (res.record) {
+        showToast("ok", res.record.starred ? "已星标收藏（清空时自动保留）" : "已取消收藏");
+      }
     } catch (err) {
       showToast("err", err instanceof Error ? err.message : "收藏操作失败");
     } finally {
       setStarringId(null);
     }
+  };
+
+  const handleResendHistoryAudio = async (rec: HistoryRecord) => {
+    const destUmo = (rec.umo || targetUmo).trim();
+    if (!destUmo) {
+      showToast("err", "请先填写目标会话 UMO");
+      return;
+    }
+    setResendingId(rec.id);
+    try {
+      const res = await apiPost<{
+        ok: boolean;
+        message?: string;
+        error?: string;
+      }>("history/resend", { id: rec.id, umo: destUmo });
+      await loadHistory(historyFilter);
+      if (res.ok) {
+        showToast("ok", "存档语音已直接重发到 Telegram（未消耗 TTS）");
+      } else {
+        showToast("err", res.message || res.error || "重发失败");
+      }
+    } catch (err) {
+      await loadHistory(historyFilter);
+      showToast("err", err instanceof Error ? err.message : "重发请求失败");
+    } finally {
+      setResendingId(null);
+    }
+  };
+
+  const handleReuseHistoryText = (rec: HistoryRecord) => {
+    const text = (rec.full_text || rec.text_preview || "").trim();
+    if (!text) return;
+    setDraftText(text);
+    showToast("ok", "已将台词填入左侧工作台");
   };
 
   const handleDeleteRecord = async (rec: HistoryRecord) => {
@@ -573,7 +641,7 @@ export function App() {
           refreshing={refreshing}
           onToggleEnabled={handleToggleEnabled}
           onRefresh={() => {
-            void loadStatus(!dirty);
+            void loadStatus(!dirty, true);
             void loadHistory(historyFilter);
           }}
         />
@@ -586,6 +654,7 @@ export function App() {
               preview={preview}
               previewLoading={previewLoading}
               allowEmotionTags={draftConfig.allow_emotion_tags}
+              configDirty={dirty}
               targetUmo={targetUmo}
               onTargetUmoChange={setTargetUmo}
               recentSessions={status?.recent_sessions || []}
@@ -623,11 +692,15 @@ export function App() {
               downloadingAudioId={downloadingAudioId}
               starringId={starringId}
               deletingId={deletingId}
+              resendingId={resendingId}
+              defaultTargetUmo={targetUmo}
               onFilterChange={handleFilterChange}
               onRefresh={() => void loadHistory(historyFilter)}
               onClear={handleClearHistory}
               onToggleAudio={handleToggleHistoryAudio}
               onDownloadAudio={handleDownloadHistoryAudio}
+              onResendAudio={handleResendHistoryAudio}
+              onReuseText={handleReuseHistoryText}
               onToggleStar={handleToggleStar}
               onDeleteRecord={handleDeleteRecord}
             />

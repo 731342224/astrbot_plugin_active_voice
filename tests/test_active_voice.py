@@ -176,6 +176,13 @@ def install_astrbot_stubs():
 
             return deco
 
+        @staticmethod
+        def on_llm_request():
+            def deco(fn):
+                return fn
+
+            return deco
+
     class Star:
         def __init__(self, context):
             self.context = context
@@ -379,12 +386,17 @@ class ActiveVoiceTests(unittest.TestCase):
         match = re.search(r"^version:\s*(\S+)", metadata_text, re.MULTILINE)
         self.assertIsNotNone(match)
         self.assertEqual(match.group(1), plugin_main.PLUGIN_VERSION)
-        self.assertEqual(plugin_main.PLUGIN_VERSION, "1.0.11")
+        self.assertEqual(plugin_main.PLUGIN_VERSION, "1.1.0")
         self.assertIn("https://github.com/731342224/astrbot_plugin_active_voice", metadata_text)
         self.assertIn("support_platforms:\n  - telegram", metadata_text)
 
         pkg = (PLUGIN_DIR / "frontend" / "package.json").read_text(encoding="utf-8")
-        self.assertIn('"version": "1.0.11"', pkg)
+        self.assertIn('"version": "1.1.0"', pkg)
+
+        bento_tsx = (
+            PLUGIN_DIR / "frontend" / "src" / "components" / "StatusBento.tsx"
+        ).read_text(encoding="utf-8")
+        self.assertIn('"1.1.0"', bento_tsx)
 
         logo_path = PLUGIN_DIR / "logo.png"
         self.assertTrue(logo_path.exists())
@@ -668,6 +680,7 @@ class ActiveVoiceTests(unittest.TestCase):
             f"/{plugin_main.PLUGIN_NAME}/history/star",
             f"/{plugin_main.PLUGIN_NAME}/history/delete",
             f"/{plugin_main.PLUGIN_NAME}/history/clear",
+            f"/{plugin_main.PLUGIN_NAME}/history/resend",
         }
         self.assertEqual(set(ctx.web_apis.keys()), expected_routes)
 
@@ -1364,6 +1377,481 @@ class ActiveVoiceTests(unittest.TestCase):
             self.assertTrue(del_resp["body"]["deleted"])
             self.assertEqual(plugin.history_store.list_records("all"), [])
             self.assertEqual(list((self.data_dir / "history_audio").iterdir()), [])
+        finally:
+            asyncio.wait_for = orig_wait_for
+            drive_coro(plugin.terminate())
+
+    def test_v110_text_cleaning_edge_cases_and_split(self):
+        # 1. NUL placeholder injection must not raise IndexError
+        injected = audio_utils.clean_voice_text(
+            "[happy] 你好 \x00KEPTEMO99\x00 \x00KEPTPAIRO88\x00",
+            allow_emotion_tags=True,
+        )
+        self.assertEqual(injected.cleaned_text, "[happy] 你好 KEPTEMO99 KEPTPAIRO88")
+
+        # 2. Relative Markdown links unwrapped before emotion tag detection
+        rel_link = audio_utils.clean_voice_text(
+            "请看[点击这里](/docs/readme)了解更多，还有[指南](guide.md#intro)。",
+            allow_emotion_tags=True,
+        )
+        self.assertEqual(rel_link.cleaned_text, "请看点击这里了解更多，还有指南。")
+        self.assertEqual(rel_link.preserved_emotion_tags, [])
+
+        # 3. allow_emotion_tags=False strips [soft tone] even when strip_stage_directions=False
+        no_emo = audio_utils.clean_voice_text(
+            "[soft tone] 晚安呀",
+            allow_emotion_tags=False,
+            strip_stage_directions=False,
+        )
+        self.assertEqual(no_emo.cleaned_text, "晚安呀")
+
+        # 4. Total emotion tag character budget cap
+        long_tag_text = " ".join(f"[very detailed calm emotion {i:02d}] 词{i}" for i in range(30))
+        capped_budget = audio_utils.clean_voice_text(
+            long_tag_text, allow_emotion_tags=True, max_total_tag_chars=120
+        )
+        total_tag_len = sum(len(t) + 2 for t in capped_budget.preserved_emotion_tags)
+        self.assertLessEqual(total_tag_len, 120)
+        self.assertGreater(len(capped_budget.preserved_emotion_tags), 0)
+
+        # 5. split_voice_text splits along sentence boundary without breaking tags
+        long_dialogue = (
+            "[轻柔安抚] 今天外面的风好大呀，你一定忙坏了吧。"
+            "<whisper>现在终于可以好好歇一口气啦。</whisper>"
+            "明天太阳升起来的时候，一切都会慢慢好起来的！"
+        )
+        chunks = audio_utils.split_voice_text(
+            long_dialogue,
+            max_text_length=40,
+            max_chunks=2,
+            allow_emotion_tags=True,
+        )
+        self.assertEqual(len(chunks), 2)
+        for ch in chunks:
+            self.assertFalse(ch.is_empty)
+            self.assertFalse(ch.exceeds_limit)
+        self.assertIn("[轻柔安抚]", chunks[0].cleaned_text)
+        self.assertIn("<whisper>", chunks[0].cleaned_text + chunks[1].cleaned_text)
+
+    def test_v110_ogg_header_guard_ffmpeg_security_cache_and_pyav_fallback(self):
+        import struct
+
+        # 1. Fake OggS bytes inside payload (invalid header version/flags) must not fake duration
+        bad_ogg = self.temp_dir / "fake_payload.ogg"
+        bad_ogg.write_bytes(
+            b"OggS\x00\x02" + struct.pack("<q", 48000 * 3) + b"\x00" * 14
+            + b"OggS\x99\xff" + struct.pack("<q", 48000 * 999999) + b"\x00" * 10
+        )
+        self.assertEqual(audio_utils.probe_ogg_opus_duration_sec(bad_ogg), 3)
+
+        # 2. resolve_ffmpeg rejects non-ffmpeg executable names
+        py_exe = sys.executable
+        self.assertIsNone(audio_utils.AudioManager.resolve_ffmpeg(py_exe))
+        self.assertIsNone(audio_utils.AudioManager.resolve_ffmpeg("/bin/sh"))
+
+        # 3. check_ffmpeg caches result and respects force_refresh
+        mgr = audio_utils.AudioManager(temp_dir=self.temp_dir)
+        sub_calls = 0
+        orig_resolve = audio_utils.AudioManager.resolve_ffmpeg
+        orig_create_sub = asyncio.create_subprocess_exec
+        orig_wait_for = asyncio.wait_for
+        orig_pyav = audio_utils._has_pyav
+        orig_pyav_sync = audio_utils._transcode_with_pyav_sync
+
+        class FakeProc:
+            def __init__(self):
+                self.returncode = 0
+                self.killed = False
+                self.waited = False
+
+            async def communicate(self):
+                return (b"ffmpeg version 7.0", b"")
+
+            def kill(self):
+                self.killed = True
+
+            async def wait(self):
+                self.waited = True
+
+        async def fake_sub(*args, **kwargs):
+            nonlocal sub_calls
+            sub_calls += 1
+            return FakeProc()
+
+        async def sync_wait_for(awaitable, timeout=None):
+            return await awaitable
+
+        try:
+            audio_utils.AudioManager.resolve_ffmpeg = staticmethod(lambda _p="ffmpeg": "/usr/bin/ffmpeg")
+            asyncio.create_subprocess_exec = fake_sub
+            asyncio.wait_for = sync_wait_for
+
+            res1 = drive_coro(mgr.check_ffmpeg("ffmpeg"))
+            res2 = drive_coro(mgr.check_ffmpeg("ffmpeg"))
+            self.assertTrue(res1["available"])
+            self.assertEqual(res1["engine"], "ffmpeg")
+            self.assertEqual(res2["version"], res1["version"])
+            self.assertEqual(sub_calls, 1)
+
+            drive_coro(mgr.check_ffmpeg("ffmpeg", force_refresh=True))
+            self.assertEqual(sub_calls, 2)
+
+            # 4. OSError starting ffmpeg falls back to PyAV when available
+            src_wav = self.temp_dir / "src_fb.wav"
+            src_wav.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+            async def broken_sub(*args, **kwargs):
+                raise PermissionError("not executable")
+
+            pyav_called = []
+
+            def fake_pyav_sync(src, dst, pad_ms=0):
+                pyav_called.append((src, dst, pad_ms))
+                Path(dst).write_bytes(b"OggS\x00\x02" + b"\x00" * 22 + b"OpusHead")
+
+            asyncio.create_subprocess_exec = broken_sub
+            audio_utils._has_pyav = lambda: True
+            audio_utils._transcode_with_pyav_sync = fake_pyav_sync
+
+            out_fb = drive_coro(mgr.transcode_to_ogg_opus(src_wav, leading_silence_ms=100))
+            self.assertTrue(out_fb.exists())
+            self.assertEqual(len(pyav_called), 1)
+            out_fb.unlink(missing_ok=True)
+
+            # 5. CancelledError kills and reaps subprocess
+            cancel_proc = FakeProc()
+
+            async def cancel_sub(*args, **kwargs):
+                return cancel_proc
+
+            async def cancel_wait_for(awaitable, timeout=None):
+                if hasattr(awaitable, "close"):
+                    awaitable.close()
+                raise asyncio.CancelledError()
+
+            asyncio.create_subprocess_exec = cancel_sub
+            asyncio.wait_for = cancel_wait_for
+            with self.assertRaises(asyncio.CancelledError):
+                drive_coro(mgr.transcode_to_ogg_opus(src_wav))
+            self.assertTrue(cancel_proc.killed)
+            self.assertTrue(cancel_proc.waited)
+        finally:
+            audio_utils.AudioManager.resolve_ffmpeg = staticmethod(orig_resolve)
+            asyncio.create_subprocess_exec = orig_create_sub
+            asyncio.wait_for = orig_wait_for
+            audio_utils._has_pyav = orig_pyav
+            audio_utils._transcode_with_pyav_sync = orig_pyav_sync
+
+    def test_v110_tg_delivery_routing_topics_and_reply_retry(self):
+        import struct
+        import tg_delivery
+
+        granule = 48000 * 2
+        ogg_bytes = (
+            b"OggS\x00\x02"
+            + struct.pack("<q", granule)
+            + b"\x00" * 14
+            + b"OpusHead\x01"
+        )
+        ogg_path = self.temp_dir / "route.ogg"
+        ogg_path.write_bytes(ogg_bytes)
+
+        class FakeBotClient:
+            def __init__(self, fail_first_reply=False):
+                self.voice_calls = []
+                self.fail_first_reply = fail_first_reply
+
+            async def send_voice(self, **kwargs):
+                kwargs["voice"].read()
+                if self.fail_first_reply and "reply_to_message_id" in kwargs:
+                    self.fail_first_reply = False
+                    raise RuntimeError("Bad Request: message to be replied not found")
+                self.voice_calls.append(kwargs)
+
+        client_a = FakeBotClient()
+        client_b = FakeBotClient(fail_first_reply=True)
+
+        class FakePlat:
+            def __init__(self, pid, pname, client):
+                self._pid = pid
+                self._pname = pname
+                self.client = client
+
+            def meta(self):
+                return types.SimpleNamespace(id=self._pid, name=self._pname)
+
+        ctx = STUBS["Context"]()
+        ctx.platform_manager = types.SimpleNamespace(
+            get_insts=lambda: [
+                FakePlat("tg_alpha", "telegram", client_a),
+                FakePlat("my_tg_bot", "telegram", client_b),
+                FakePlat("qq_bot", "aiocqhttp", object()),
+            ]
+        )
+
+        # Custom platform ID routed to exact bot B, not bot A; QQ rejected
+        self.assertTrue(tg_delivery.is_telegram_session(ctx, None, "my_tg_bot:FriendMessage:555"))
+        self.assertFalse(tg_delivery.is_telegram_session(ctx, None, "qq_bot:FriendMessage:555"))
+
+        resolved = tg_delivery.resolve_telegram_target(ctx, None, "my_tg_bot:FriendMessage:555")
+        self.assertIs(resolved[0], client_b)
+        self.assertEqual(resolved[1], 555)
+
+        # Forum topic ID extracted from raw_message when event.get_group_id() omits #thread_id
+        forum_ev = STUBS["AstrMessageEvent"](
+            umo="my_tg_bot:GroupMessage:-100999",
+            platform="telegram",
+            group_id="-100999",
+        )
+        forum_ev.client = client_b
+        forum_ev.message_obj = types.SimpleNamespace(
+            message_id=321,
+            raw_message=types.SimpleNamespace(message_thread_id=77),
+        )
+        orig_wait_for = asyncio.wait_for
+
+        async def sync_wait_for(awaitable, timeout=None):
+            return await awaitable
+
+        asyncio.wait_for = sync_wait_for
+        try:
+            drive_coro(
+                tg_delivery.deliver_voice_bubble(
+                    context=ctx,
+                    message_chain_cls=STUBS["Context"].__mro__[0],
+                    record_cls=STUBS["Record"],
+                    final_path=ogg_path,
+                    is_ogg_opus=True,
+                    event=forum_ev,
+                    target_umo=forum_ev.unified_msg_origin,
+                    reply_to_in_group=True,
+                    timeout_sec=10,
+                )
+            )
+        finally:
+            asyncio.wait_for = orig_wait_for
+        # First reply failed with "message to be replied not found" -> retried without reply_to_message_id
+        self.assertEqual(len(client_a.voice_calls), 0)
+        self.assertEqual(len(client_b.voice_calls), 1)
+        self.assertEqual(client_b.voice_calls[0]["chat_id"], -100999)
+        self.assertEqual(client_b.voice_calls[0]["message_thread_id"], 77)
+        self.assertNotIn("reply_to_message_id", client_b.voice_calls[0])
+
+    def test_v110_history_store_corrupt_guard_star_cap_eviction_and_throttle(self):
+        store = HistoryStore(self.data_dir, max_records=3, max_sessions=10)
+        sample_src = self.temp_dir / "keep_corrupt.ogg"
+        sample_src.write_bytes(b"OggS\x00\x02" + b"\x00" * 22 + b"OpusHead")
+
+        # 1. Corrupt history JSON is backed up and existing audio files are NOT deleted
+        rec1 = store.add_record(
+            source="llm_tool",
+            umo="telegram:FriendMessage:1",
+            text="保留音频",
+            provider_id="fish_s1",
+            status="success",
+            audio_format="ogg",
+            audio_source_path=sample_src,
+        )
+        audio_path = self.data_dir / "history_audio" / f"{rec1['id']}.ogg"
+        self.assertTrue(audio_path.exists())
+        store.history_file.write_text("{broken json", encoding="utf-8")
+
+        store.add_record(
+            source="llm_tool",
+            umo="telegram:FriendMessage:2",
+            text="新记录",
+            provider_id="fish_s1",
+            status="success",
+        )
+        self.assertTrue(audio_path.exists())
+        backups = list(self.data_dir.glob("voice_history.json.corrupt.*"))
+        self.assertEqual(len(backups), 1)
+
+        # 2. Starred cap returns limit_reached without evicting old stars; unstar old record returns evicted=True
+        store2 = HistoryStore(self.data_dir / "star_test", max_records=2, max_sessions=10)
+        old_rec = store2.add_record(
+            source="llm_tool", umo="telegram:FriendMessage:1", text="老收藏", provider_id="fish", status="success"
+        )
+        self.assertEqual(store2.toggle_star_detailed(old_rec["id"])["status"], "ok")
+        for idx in range(52):
+            r = store2.add_record(
+                source="llm_tool", umo="telegram:FriendMessage:1", text=f"条目 {idx}", provider_id="fish", status="success"
+            )
+            if idx < 49:
+                self.assertEqual(store2.toggle_star_detailed(r["id"])["status"], "ok")
+            elif idx == 49:
+                cap_res = store2.toggle_star_detailed(r["id"])
+                self.assertEqual(cap_res["status"], "limit_reached")
+                self.assertEqual(cap_res["limit"], 50)
+
+        # Unstar the old record (outside 2-item unstarred ring buffer) -> evicted=True, status="ok"
+        unstar_res = store2.toggle_star_detailed(old_rec["id"])
+        self.assertEqual(unstar_res["status"], "ok")
+        self.assertTrue(unstar_res["evicted"])
+        self.assertIsNone(unstar_res["record"])
+
+        # 3. record_session throttling skips redundant disk writes within min_interval_sec
+        store2.record_session("telegram:FriendMessage:9", "telegram", "User9", min_interval_sec=60.0)
+        mtime1 = store2.sessions_file.stat().st_mtime_ns
+        store2.sessions_file.write_text("[]", encoding="utf-8")
+        store2.record_session("telegram:FriendMessage:9", "telegram", "User9", min_interval_sec=60.0)
+        # Throttled: did not overwrite sessions_file
+        self.assertEqual(store2.sessions_file.read_text(encoding="utf-8"), "[]")
+        self.assertGreater(mtime1, 0)
+
+    def test_v110_dynamic_tool_visibility_guards_split_resend_and_reload(self):
+        import struct
+
+        granule = 48000 * 2
+        ogg_bytes = (
+            b"OggS\x00\x02"
+            + struct.pack("<q", granule)
+            + b"\x00" * 14
+            + b"OpusHead\x01"
+        )
+        fish = FakeTTSProvider(
+            "fish_s1",
+            model="s3-pro",
+            ptype="fishaudio_tts_api",
+            audio_bytes=ogg_bytes,
+            suffix=".ogg",
+            temp_dir=self.temp_dir,
+        )
+        ctx = STUBS["Context"](providers=[fish], default_provider=fish)
+
+        class FakeTGClient:
+            def __init__(self):
+                self.voice_calls = []
+
+            async def send_chat_action(self, **kwargs):
+                pass
+
+            async def send_voice(self, **kwargs):
+                kwargs["voice"].read()
+                self.voice_calls.append(kwargs)
+
+        tg_client = FakeTGClient()
+
+        class FakeTGPlat:
+            def __init__(self):
+                self.client = tg_client
+
+            def meta(self):
+                return types.SimpleNamespace(id="telegram", name="telegram")
+
+        ctx.platform_manager = types.SimpleNamespace(get_insts=lambda: [FakeTGPlat()])
+        cfg = STUBS["AstrBotConfig"](
+            {
+                "enabled": True,
+                "tts_provider_id": "fish_s1",
+                "max_text_length": 20,
+                "auto_split_long_text": True,
+                "leading_silence_ms": 0,
+            }
+        )
+        plugin = plugin_main.ActiveVoicePlugin(ctx, cfg)
+        plugin.audio_manager = audio_utils.AudioManager(temp_dir=self.temp_dir)
+        self.assertIn("20 个纯口语字符", plugin._voice_tool.description)
+
+        orig_wait_for = asyncio.wait_for
+
+        async def sync_wait_for(awaitable, timeout=None):
+            return await awaitable
+
+        asyncio.wait_for = sync_wait_for
+        try:
+            dm_ev = STUBS["AstrMessageEvent"](umo="telegram:FriendMessage:201", platform="telegram")
+            qq_ev = STUBS["AstrMessageEvent"](umo="aiocqhttp:FriendMessage:202", platform="aiocqhttp")
+            grp_ev = STUBS["AstrMessageEvent"](
+                umo="telegram:GroupMessage:-100203", platform="telegram", group_id="-100203"
+            )
+
+            # 1. Non-Telegram session blocked before TTS + hidden in on_llm_request
+            drive_coro(plugin._observe_active_session(qq_ev))
+            self.assertEqual(plugin.history_store.list_sessions(), [])
+
+            class FakeFuncTool:
+                def __init__(self):
+                    self.removed = []
+
+                def remove_tool(self, name):
+                    self.removed.append(name)
+
+            req_qq = types.SimpleNamespace(func_tool=FakeFuncTool())
+            drive_coro(plugin._prepare_llm_voice_tool(qq_ev, req_qq))
+            self.assertEqual(req_qq.func_tool.removed, ["send_voice_message"])
+
+            qq_wrapper = STUBS["ContextWrapper"](STUBS["AstrAgentContext"](event=qq_ev))
+            qq_res = drive_coro(ctx.llm_tools[0].call(qq_wrapper, text="你好"))
+            self.assertIn("不是 Telegram", qq_res)
+            self.assertEqual(fish.calls, [])
+
+            # private_only hides tool in group
+            plugin.update_config({"scope_mode": "private_only"})
+            req_grp = types.SimpleNamespace(func_tool=FakeFuncTool())
+            drive_coro(plugin._prepare_llm_voice_tool(grp_ev, req_grp))
+            self.assertEqual(req_grp.func_tool.removed, ["send_voice_message"])
+            plugin.update_config({"scope_mode": "all"})
+
+            # 2. auto_split_long_text sends 2 voice bubbles seamlessly
+            dm_wrapper = STUBS["ContextWrapper"](STUBS["AstrAgentContext"](event=dm_ev))
+            split_text = "[happy] 今天外面下雨啦，记得多穿点衣服。晚上早点睡，明天见！"
+            split_receipt = drive_coro(ctx.llm_tools[0].call(dm_wrapper, text=split_text))
+            self.assertIn("拆分为 2 条发送成功", split_receipt)
+            self.assertEqual(len(fish.calls), 2)
+            self.assertEqual(len(tg_client.voice_calls), 2)
+
+            # 3. panel_test_send does NOT trigger AI cooldown
+            plugin.update_config({"session_cooldown_sec": 60})
+            plugin._last_voice_ts.clear()
+            req = STUBS["request"]
+            req.set_json({"text": "面板测发不占冷却", "umo": "telegram:FriendMessage:201"})
+            test_resp = drive_coro(plugin.api_test_send())
+            self.assertTrue(test_resp["body"]["ok"])
+            self.assertNotIn("telegram:FriendMessage:201", plugin._last_voice_ts)
+
+            # 4. history/resend sends archived audio without calling TTS
+            rec_id = test_resp["body"]["record"]["id"]
+            tts_calls_before = len(fish.calls)
+            req.set_json({"id": rec_id})
+            resend_resp = drive_coro(plugin.api_history_resend())
+            self.assertEqual(resend_resp["status"], 200)
+            self.assertTrue(resend_resp["body"]["ok"])
+            self.assertEqual(resend_resp["body"]["record"]["source"], "panel_resend")
+            self.assertEqual(len(fish.calls), tts_calls_before)
+            self.assertEqual(len(tg_client.voice_calls), 4)
+
+            # 5. api_test_synthesize transcodes WAV even when leading_silence_ms=0
+            wav_provider = FakeTTSProvider(
+                "fish_wav",
+                audio_bytes=b"RIFF\x24\x00\x00\x00WAVEfmt ",
+                suffix=".wav",
+                temp_dir=self.temp_dir,
+            )
+            ctx.providers = [wav_provider]
+            plugin.update_config({"tts_provider_id": "fish_wav", "leading_silence_ms": 0})
+            tc_calls = []
+
+            async def fake_tc_wav(input_path, ffmpeg_path="ffmpeg", timeout_sec=20, leading_silence_ms=0):
+                tc_calls.append(leading_silence_ms)
+                out_ogg = self.temp_dir / f"synth_{uuid.uuid4().hex}.ogg"
+                out_ogg.write_bytes(ogg_bytes)
+                return out_ogg
+
+            plugin.audio_manager.transcode_to_ogg_opus = fake_tc_wav
+            req.set_json({"text": "试听直转OGG", "leading_silence_ms": 0, "enable_transcode_ogg": True})
+            synth_resp = drive_coro(plugin.api_test_synthesize())
+            self.assertEqual(synth_resp["status"], 200)
+            self.assertTrue(synth_resp["body"]["transcoded"])
+            self.assertEqual(synth_resp["body"]["audio_format"], "ogg")
+            self.assertEqual(tc_calls, [0])
+
+            # 6. Hot-reload: terminating old instance must not pop new instance from registry
+            plugin_new = plugin_main.ActiveVoicePlugin(ctx, cfg)
+            drive_coro(plugin.terminate())
+            self.assertIs(plugin_main._PLUGIN_REGISTRY.get(plugin_main.PLUGIN_NAME), plugin_new)
+            drive_coro(plugin_new.terminate())
+            self.assertNotIn(plugin_main.PLUGIN_NAME, plugin_main._PLUGIN_REGISTRY)
         finally:
             asyncio.wait_for = orig_wait_for
             drive_coro(plugin.terminate())

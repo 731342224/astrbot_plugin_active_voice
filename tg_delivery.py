@@ -78,6 +78,95 @@ def _extract_reply_message_id(event: Any) -> int | None:
         return None
 
 
+def _collect_platform_candidates(context: Any, platform_id: str) -> list[Any]:
+    candidates: list[Any] = []
+    seen: set[int] = set()
+
+    def _add(inst: Any) -> None:
+        if inst is not None and id(inst) not in seen:
+            seen.add(id(inst))
+            candidates.append(inst)
+
+    get_plat_fn = getattr(context, "get_platform", None) if context is not None else None
+    if callable(get_plat_fn) and platform_id:
+        try:
+            _add(get_plat_fn(platform_id))
+        except Exception:
+            pass
+
+    pm = getattr(context, "platform_manager", None) if context is not None else None
+    if pm is not None:
+        get_insts = getattr(pm, "get_insts", None)
+        if callable(get_insts):
+            try:
+                for inst in get_insts() or []:
+                    _add(inst)
+            except Exception:
+                pass
+    return candidates
+
+
+def _get_platform_meta(inst: Any) -> tuple[str, str]:
+    meta_fn = getattr(inst, "meta", None)
+    inst_pid = ""
+    inst_pname = ""
+    try:
+        meta = meta_fn() if callable(meta_fn) else meta_fn
+        if meta is not None:
+            inst_pid = str(getattr(meta, "id", "") or "").strip()
+            inst_pname = str(getattr(meta, "name", "") or "").strip().lower()
+    except Exception:
+        pass
+    return inst_pid, inst_pname
+
+
+def is_telegram_session(
+    context: Any = None,
+    event: Any = None,
+    target_umo: str = "",
+) -> bool:
+    """Return True when the target session belongs to a Telegram platform adapter."""
+    if event is not None:
+        get_plat = getattr(event, "get_platform_name", None)
+        if callable(get_plat):
+            try:
+                pname = str(get_plat() or "").strip().lower()
+                if pname:
+                    return pname == "telegram"
+            except Exception:
+                pass
+
+    umo_str = str(target_umo or "").strip()
+    if not umo_str:
+        return False
+
+    platform_id = umo_str.split(":", 1)[0].strip()
+    if platform_id.lower().startswith("telegram"):
+        return True
+
+    if context is not None and platform_id:
+        for inst in _collect_platform_candidates(context, platform_id):
+            inst_pid, inst_pname = _get_platform_meta(inst)
+            if inst_pid == platform_id and inst_pname == "telegram":
+                return True
+
+    return False
+
+
+def _extract_event_thread_id(event: Any) -> int | None:
+    if event is None:
+        return None
+    msg_obj = getattr(event, "message_obj", None)
+    raw_msg = getattr(msg_obj, "raw_message", None) if msg_obj is not None else None
+    raw_tid = getattr(raw_msg, "message_thread_id", None) if raw_msg is not None else None
+    if raw_tid is None:
+        return None
+    try:
+        return int(raw_tid)
+    except (TypeError, ValueError):
+        return None
+
+
 def resolve_telegram_target(
     context: Any,
     event: Any,
@@ -85,17 +174,18 @@ def resolve_telegram_target(
 ) -> tuple[Any | None, str | int | None, int | None, int | None]:
     """Resolve (tg_client, chat_id, message_thread_id, reply_to_message_id)."""
     umo_str = str(target_umo or "").strip()
-    is_tg = umo_str.lower().startswith("telegram")
-    if not is_tg and event is not None:
-        get_plat = getattr(event, "get_platform_name", None)
-        if callable(get_plat) and str(get_plat() or "").lower() == "telegram":
-            is_tg = True
-    if not is_tg:
+    if not is_telegram_session(context, event, umo_str):
         return None, None, None, None
 
     chat_id: str | int | None = None
     thread_id: int | None = None
     reply_msg_id = _extract_reply_message_id(event)
+
+    parts = umo_str.split(":", 2)
+    platform_id = parts[0].strip() if len(parts) >= 1 else ""
+    umo_chat_id, umo_thread_id = (
+        parse_tg_chat_and_thread(parts[2]) if len(parts) == 3 else (None, None)
+    )
 
     if event is not None:
         for attr in ("get_group_id", "get_sender_id"):
@@ -106,56 +196,45 @@ def resolve_telegram_target(
                     chat_id, thread_id = parse_tg_chat_and_thread(raw)
                     if chat_id is not None:
                         break
+        if chat_id is None:
+            chat_id = umo_chat_id
+        if thread_id is None:
+            thread_id = umo_thread_id if umo_thread_id is not None else _extract_event_thread_id(event)
         client = getattr(event, "client", None)
         if client is not None and callable(getattr(client, "send_voice", None)) and chat_id is not None:
             return client, chat_id, thread_id, reply_msg_id
 
-    parts = umo_str.split(":", 2)
-    platform_id = parts[0] if len(parts) >= 1 else ""
-    if chat_id is None and len(parts) == 3:
-        chat_id, thread_id = parse_tg_chat_and_thread(parts[2])
+    if chat_id is None:
+        chat_id = umo_chat_id
+    if thread_id is None:
+        thread_id = umo_thread_id if umo_thread_id is not None else _extract_event_thread_id(event)
 
     if chat_id is None:
         return None, None, None, reply_msg_id
 
-    candidates: list[Any] = []
-    get_plat_fn = getattr(context, "get_platform", None)
-    if callable(get_plat_fn) and platform_id:
-        try:
-            inst = get_plat_fn(platform_id)
-            if inst is not None:
-                candidates.append(inst)
-        except Exception:
-            pass
+    candidates = _collect_platform_candidates(context, platform_id)
 
-    pm = getattr(context, "platform_manager", None)
-    if pm is not None:
-        get_insts = getattr(pm, "get_insts", None)
-        if callable(get_insts):
-            try:
-                for inst in get_insts() or []:
-                    candidates.append(inst)
-            except Exception:
-                pass
+    # Pass 1: exact platform_id match
+    if platform_id:
+        for inst in candidates:
+            inst_pid, inst_pname = _get_platform_meta(inst)
+            if inst_pid != platform_id:
+                continue
+            if inst_pname and inst_pname != "telegram":
+                continue
+            client = getattr(inst, "client", None)
+            if client is not None and callable(getattr(client, "send_voice", None)):
+                return client, chat_id, thread_id, reply_msg_id
 
-    for inst in candidates:
-        meta_fn = getattr(inst, "meta", None)
-        inst_pid = ""
-        inst_pname = ""
-        try:
-            meta = meta_fn() if callable(meta_fn) else meta_fn
-            if meta is not None:
-                inst_pid = str(getattr(meta, "id", "") or "")
-                inst_pname = str(getattr(meta, "name", "") or "").lower()
-        except Exception:
-            pass
-
-        if platform_id and inst_pid and inst_pid != platform_id and inst_pname != "telegram":
-            continue
-
-        client = getattr(inst, "client", None)
-        if client is not None and callable(getattr(client, "send_voice", None)):
-            return client, chat_id, thread_id, reply_msg_id
+    # Pass 2: generic telegram fallback when platform_id is empty or literal "telegram"
+    if not platform_id or platform_id.lower() == "telegram":
+        for inst in candidates:
+            _inst_pid, inst_pname = _get_platform_meta(inst)
+            if inst_pname != "telegram":
+                continue
+            client = getattr(inst, "client", None)
+            if client is not None and callable(getattr(client, "send_voice", None)):
+                return client, chat_id, thread_id, reply_msg_id
 
     return None, None, None, reply_msg_id
 
@@ -241,6 +320,25 @@ def build_record_component(record_cls: Any, file_path: Path) -> Any:
     return record_cls(file=str(file_path))
 
 
+def _is_reply_target_missing_error(exc: Exception) -> bool:
+    text = str(exc or "").lower()
+    return any(
+        needle in text
+        for needle in (
+            "message to be replied not found",
+            "reply message not found",
+            "replied message not found",
+            "message to reply not found",
+        )
+    )
+
+
+async def _await_with_optional_timeout(awaitable: Any, timeout_sec: float | None) -> Any:
+    if timeout_sec is not None and timeout_sec > 0:
+        return await asyncio.wait_for(awaitable, timeout=timeout_sec)
+    return await awaitable
+
+
 async def deliver_voice_bubble(
     *,
     context: Any,
@@ -252,6 +350,7 @@ async def deliver_voice_bubble(
     target_umo: str,
     reply_to_in_group: bool = True,
     resolved_target: tuple[Any | None, str | int | None, int | None, int | None] | None = None,
+    timeout_sec: float | None = None,
 ) -> None:
     if resolved_target is None:
         tg_client, chat_id, thread_id, reply_msg_id = resolve_telegram_target(
@@ -273,14 +372,32 @@ async def deliver_voice_bubble(
             and is_group_session(event, target_umo)
         ):
             send_kwargs["reply_to_message_id"] = reply_msg_id
-        with final_path.open("rb") as fh:
-            await tg_client.send_voice(chat_id=chat_id, voice=fh, **send_kwargs)
+        try:
+            with final_path.open("rb") as fh:
+                await _await_with_optional_timeout(
+                    tg_client.send_voice(chat_id=chat_id, voice=fh, **send_kwargs),
+                    timeout_sec,
+                )
+        except Exception as exc:
+            if "reply_to_message_id" in send_kwargs and _is_reply_target_missing_error(exc):
+                retry_kwargs = {
+                    k: v for k, v in send_kwargs.items() if k != "reply_to_message_id"
+                }
+                with final_path.open("rb") as fh:
+                    await _await_with_optional_timeout(
+                        tg_client.send_voice(chat_id=chat_id, voice=fh, **retry_kwargs),
+                        timeout_sec,
+                    )
+                return
+            raise
         return
 
     chain = message_chain_cls([build_record_component(record_cls, final_path)])
     if event is not None:
-        await event.send(chain)
+        await _await_with_optional_timeout(event.send(chain), timeout_sec)
     elif target_umo:
-        await context.send_message(target_umo, chain)
+        await _await_with_optional_timeout(
+            context.send_message(target_umo, chain), timeout_sec
+        )
     else:
         raise ValueError("缺少目标会话 event 或 umo")

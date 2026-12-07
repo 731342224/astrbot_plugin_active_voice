@@ -3,7 +3,7 @@ display_name: 主动语音气泡 (Active Voice)
 short_desc: 仅支持 Telegram 的主动语音气泡插件，让大模型按情境安全自主发送带波形语音条，含双端响应式控制面板
 desc: >-
   仅支持 Telegram 的主动语音气泡插件。封装单一原子工具 send_voice_message，复用 AstrBot 已配置的 TTS 提供商（如 Fish Audio）并在插件进程内完成口语清洗、OGG/Opus 转码、原生 send_voice 语音气泡发送与临时缓存回收；支持在关闭全局自动 TTS 的情况下独立运行，并提供适配手机与桌面端的侧边栏控制台。启用插件后请在管理员后台检查目标人格（Persona）的工具权限设置，确认未屏蔽 send_voice_message。
-version: 1.0.11
+version: 1.1.0
 author: astrbot_plugin_active_voice
 repo: https://github.com/731342224/astrbot_plugin_active_voice
 astrbot_version: ">=4.30.0,<5"

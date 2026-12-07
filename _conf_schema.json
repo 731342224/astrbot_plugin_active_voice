@@ -56,6 +56,12 @@
     "hint": "清洗后超过该长度将拒绝合成，引导大模型精简口语台词。",
     "default": 180
   },
+  "auto_split_long_text": {
+    "description": "超长台词自动按句拆分发送（最多 2 条）",
+    "type": "bool",
+    "hint": "开启后，若口语台词超过单次最大字符数，将尝试沿句末标点自动拆分为最多 2 条语音连续发送；无法安全拆分时仍拒绝并提示精简。",
+    "default": false
+  },
   "clean_markdown": {
     "description": "合成前自动清理 Markdown 符号、代码块与 URL",
     "type": "bool",
@@ -113,6 +119,12 @@
         "type": "int",
         "hint": "超时后立即强杀并回收子进程，防止低配服务器僵尸进程堆积。",
         "default": 20
+      },
+      "send_timeout_sec": {
+        "description": "Telegram 发送超时上限（秒）",
+        "type": "int",
+        "hint": "防止 Telegram 上传网络波动导致协程长期挂起。",
+        "default": 30
       },
       "max_concurrent_transcodes": {
         "description": "最大并发转码数",
